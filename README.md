@@ -9,6 +9,16 @@ main-computer display ports: the 320x170 LilyGO T-Display S3 and an ESP32-S3
 N16R8 with a 480x320 ILI9488 SPI display. The normative product and interaction
 specification is the [ASkompu GitHub Wiki](https://github.com/Mikky100/ASkompu/wiki).
 
+## Desktop simulator (Windows and Linux)
+
+Try ASkompu without the physical hardware using the desktop simulator, which
+runs the actual application core with simulated speed, wheel pulses, time and
+button inputs. The simulator can also build and test compatible upstream
+branches, tags and commits.
+
+- [Download the latest ASkompu Simulator release](https://github.com/Mikky100/ASkompu-sim/releases/latest)
+- [ASkompu Simulator repository and documentation](https://github.com/Mikky100/ASkompu-sim)
+
 ## Competition runtime
 
 TIME, SPEED and MITTIS calculation, start waiting, normal points, immediate
