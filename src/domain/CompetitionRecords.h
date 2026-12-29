@@ -55,6 +55,7 @@ struct StageResult {
   PointType endPointType = PointType::JAT;
   EventClockTime endClockTime;
   int64_t finalDeltaSeconds = 0;
+  // Only seconds outside the allowance contribute to points.
   uint64_t lateSeconds = 0;
   uint64_t earlySeconds = 0;
   uint64_t points = 0;

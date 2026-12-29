@@ -14,15 +14,15 @@ namespace {
 void testScoringTruncatesTowardZeroAndUsesFactors() {
   const domain::EventClockTime clock{12, 34, 56};
   domain::StageResult early = domain::scoreStage(
-      0, domain::PointType::JAT, clock, 1999, 1, 3);
-  TEST_ASSERT_EQUAL_INT64(1, early.finalDeltaSeconds);
+      0, domain::PointType::JAT, clock, 11999, 1, 3);
+  TEST_ASSERT_EQUAL_INT64(11, early.finalDeltaSeconds);
   TEST_ASSERT_EQUAL_UINT64(0, early.lateSeconds);
   TEST_ASSERT_EQUAL_UINT64(1, early.earlySeconds);
   TEST_ASSERT_EQUAL_UINT64(3, early.points);
 
   domain::StageResult late = domain::scoreStage(
-      1, domain::PointType::FINISH_M, clock, -1999, 1, 3);
-  TEST_ASSERT_EQUAL_INT64(-1, late.finalDeltaSeconds);
+      1, domain::PointType::FINISH_M, clock, -11999, 1, 3);
+  TEST_ASSERT_EQUAL_INT64(-11, late.finalDeltaSeconds);
   TEST_ASSERT_EQUAL_UINT64(1, late.lateSeconds);
   TEST_ASSERT_EQUAL_UINT64(0, late.earlySeconds);
   TEST_ASSERT_EQUAL_UINT64(1, late.points);
@@ -31,6 +31,21 @@ void testScoringTruncatesTowardZeroAndUsesFactors() {
       2, domain::PointType::JAT, clock, -999, 1, 3);
   TEST_ASSERT_EQUAL_INT64(0, subSecond.finalDeltaSeconds);
   TEST_ASSERT_EQUAL_UINT64(0, subSecond.points);
+}
+
+void testScoringAllowsTenSecondsPerStage() {
+  for (auto end : {domain::PointType::JAT, domain::PointType::FINISH_M}) {
+    for (int ms : {-10999, -10000, -1999, 0, 7000, 10000, 10999}) {
+      const auto score = domain::scoreStage(0, end, {}, ms, 1, 3);
+      TEST_ASSERT_EQUAL_INT64(ms / 1000, score.finalDeltaSeconds);
+      TEST_ASSERT_EQUAL_UINT64(0, score.points);
+      TEST_ASSERT_EQUAL_UINT64(0, score.earlySeconds + score.lateSeconds);
+    }
+    TEST_ASSERT_EQUAL_UINT64(3, domain::scoreStage(0, end, {}, 11000, 1, 3).points);
+    TEST_ASSERT_EQUAL_UINT64(1, domain::scoreStage(0, end, {}, -11000, 1, 3).points);
+    TEST_ASSERT_EQUAL_UINT64(20, domain::scoreStage(0, end, {}, 15000, 2, 4).points);
+    TEST_ASSERT_EQUAL_UINT64(20, domain::scoreStage(0, end, {}, -20000, 2, 4).points);
+  }
 }
 
 void testScoringAndTotalsSaturate() {
@@ -71,7 +86,7 @@ void testStageResultsCanBeRebuiltFromEvents() {
   jat.eventType = domain::DomainEventType::JAT;
   jat.payload.hasStageResult = true;
   jat.payload.stageResult =
-      domain::scoreStage(0, domain::PointType::JAT, {}, -4000, 1, 3);
+      domain::scoreStage(0, domain::PointType::JAT, {}, -14000, 1, 3);
   uint64_t id = 0;
   TEST_ASSERT_TRUE(repository.append(jat, id));
   const std::vector<domain::StageResult> rebuilt =
@@ -85,6 +100,7 @@ void testStageResultsCanBeRebuiltFromEvents() {
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(testScoringTruncatesTowardZeroAndUsesFactors);
+  RUN_TEST(testScoringAllowsTenSecondsPerStage);
   RUN_TEST(testScoringAndTotalsSaturate);
   RUN_TEST(testRamRepositoryAssignsOrderedIdsAndMarksCancellation);
   RUN_TEST(testStageResultsCanBeRebuiltFromEvents);

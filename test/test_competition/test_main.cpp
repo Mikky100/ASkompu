@@ -486,6 +486,270 @@ void acceptNoon(core::ApplicationCore& app) {
   press(app, core::ButtonId::Point, core::ButtonEventType::Release);
 }
 
+void testEmitMlaUlaWaitForDepartureEvenWithMovementOrRestart() {
+  for (auto type : {domain::JatType::EMIT_ULA, domain::JatType::EMIT_MLA}) {
+    auto order = jatThenFinishOrder(type);
+    order.startHour = 11;
+    order.startMinute = 23;
+    order.segments[1].value = 300;
+    constexpr uint32_t arrival = (11 * 3600 + 23 * 60 + 34) * 1000UL;
+    for (bool moving : {false, true}) {
+      domain::CompetitionEngine engine;
+      TEST_ASSERT_TRUE(engine.activate(order, arrival, 0));
+      engine.pointReleased(0);
+      engine.pointReleased(0, 1000, {11, 23, 34}, {});
+      engine.dismissJatResult(0);
+      if (moving) engine.addDistanceMillimeters(800);
+      TEST_ASSERT_TRUE(engine.acceptNextStageStart({11, 25, 0}, arrival, 0));
+      if (moving) engine.addDistanceMillimeters(200);
+      TEST_ASSERT_EQUAL_INT64(86000, engine.deltaMs());
+      domain::CompetitionEngine restored;
+      TEST_ASSERT_TRUE(restored.restoreProgress(order, engine.progressSnapshot(),
+                                                arrival, 0));
+      for (auto run : {&engine, &restored}) {
+        run->tick(85999);
+        TEST_ASSERT_EQUAL_INT64(1, run->deltaMs());
+        TEST_ASSERT_TRUE(run->firstSegmentPending());
+        TEST_ASSERT_TRUE(run->pointReleased(85999) == domain::PointResult::IGNORED);
+        run->tick(86000);
+        run->tick(86000);
+        TEST_ASSERT_FALSE(run->firstSegmentPending());
+        TEST_ASSERT_EQUAL_INT64(300000, run->deltaMs());
+        run->tick(386000);
+        TEST_ASSERT_EQUAL_INT64(0, run->deltaMs());
+      }
+    }
+  }
+}
+
+void testUndoKeepsSignedTravelAndIndependentTripReset() {
+  for (int travel : {20, -20, 0}) {
+    FakeTimeSource source;
+    core::SoftwareClock clock(source);
+    core::ApplicationCore app(clock, 1000, 1000000);
+    app.setInitialRouteOrder(twoSegmentOrder(domain::SegmentType::SPEED, 36,
+                                             domain::SegmentType::TIME, 90), true);
+    acceptNoon(app);
+    app.handleDistancePulses({1000, 0, 100000, 100000});
+    source.nowMs = 100000;
+    press(app, core::ButtonId::Point, core::ButtonEventType::Release);
+    const auto index = app.eventRepository().count() - 1;
+    press(app, core::ButtonId::Trip1Reset);
+    press(app, core::ButtonId::Trip1Reset, core::ButtonEventType::Release);
+    app.handleDistancePulses({travel == 0 ? 0U : 20U, 100000, 200000, 200000,
+                              travel < 0});
+    source.nowMs += 2000;
+    press(app, core::ButtonId::Left);
+    const int64_t net = 1000000 + travel * 1000;
+    TEST_ASSERT_EQUAL_INT64(net, app.competition().stageDistanceMillimeters());
+    TEST_ASSERT_EQUAL_INT64(net, app.competition().segmentDistanceMillimeters());
+    TEST_ASSERT_EQUAL_INT64(net / 10, app.competition().idealTimeMs());
+    TEST_ASSERT_EQUAL_INT64(net / 10 - 102000, app.competition().deltaMs());
+    TEST_ASSERT_EQUAL_INT64(travel * 1000, app.trip1DistanceMillimeters());
+    TEST_ASSERT_EQUAL_INT64(net, app.trip2DistanceMillimeters());
+    TEST_ASSERT_TRUE(app.eventRepository().at(index)->cancelled);
+    TEST_ASSERT_FALSE(app.competition().hasUndoPrompt(source.nowMs));
+  }
+}
+
+void testJatAndFinishKeepRawDeltasAndScoreOnlyExcess() {
+  FakeTimeSource source;
+  core::SoftwareClock clock(source);
+  core::ApplicationCore app(clock, 1000, 1000000);
+  auto order = jatThenFinishOrder(domain::JatType::EMIT_ULA);
+  order.segments[0].value = 60;
+  app.setInitialRouteOrder(order, true);
+  acceptNoon(app);
+  source.nowMs = 45000;
+  app.tick(45000000);
+  TEST_ASSERT_EQUAL_INT64(15, app.displayModel().competition.deltaSeconds);
+  const size_t jatIndex = app.eventRepository().count();
+  press(app, core::ButtonId::Point, core::ButtonEventType::Release);
+  TEST_ASSERT_EQUAL_INT64(15000, app.competition().finalDeltaMs());
+  TEST_ASSERT_EQUAL_INT64(15000, app.eventRepository().at(jatIndex)->deltaMs);
+  TEST_ASSERT_EQUAL_UINT64(15, app.competition().totalPoints());
+  press(app, core::ButtonId::Right);  // proposal 12:02:00
+  press(app, core::ButtonId::Right);
+  source.nowMs = 160000;
+  app.tick(160000000);
+  press(app, core::ButtonId::Point, core::ButtonEventType::Release);
+  TEST_ASSERT_EQUAL_INT64(-20000, app.competition().finalDeltaMs());
+  TEST_ASSERT_EQUAL_UINT64(25, app.displayModel().finishResult.totalPoints);
+  const auto results = domain::stageResultsFromEvents(app.eventRepository());
+  TEST_ASSERT_EQUAL_size_t(2, results.size());
+  TEST_ASSERT_EQUAL_UINT64(10, results[1].points);
+  TEST_ASSERT_EQUAL_UINT64(25, domain::totalStagePoints(results));
+}
+
+void testRoadBreakCheckpointAfterJatKeepsNextStage() {
+  const auto order = jatThenFinishOrder(domain::JatType::EMIT_ULA);
+  domain::CompetitionEngine engine;
+  activateAtNoon(engine, order);
+  domain::SegmentOverride request, accepted;
+  request.overrideType = domain::OverrideType::ROAD_BREAK;
+  request.endPointIndex = 1;
+  request.replacementDurationSeconds = 660;
+  TEST_ASSERT_TRUE(engine.applyOverride(request, accepted));
+  engine.pointReleased(660000, 1000, {12, 11, 0}, {});
+  auto snapshot = engine.progressSnapshot();
+  TEST_ASSERT_FALSE(snapshot.hasActiveOverride);
+  snapshot.hasActiveOverride = true;  // 0.1.2 left the completed TK in NVS
+  snapshot.activeOverrideType = domain::OverrideType::ROAD_BREAK;
+  snapshot.overrideEndPointIndex = 1;
+  snapshot.overrideDurationSeconds = 660;
+  domain::CompetitionEngine restored;
+  TEST_ASSERT_TRUE(restored.restoreProgress(order, snapshot, 43860000, 0));
+  TEST_ASSERT_NULL(restored.activeOverride());
+  TEST_ASSERT_EQUAL_UINT16(1, restored.currentSegmentIndex());
+  TEST_ASSERT_TRUE(restored.acceptNextStageStart({12, 12, 0}, 43860000, 0));
+  restored.tick(60000);
+  TEST_ASSERT_EQUAL_INT64(20000, restored.idealTimeMs());
+}
+
+void testSwitchingEqualProfilesPreservesScoredStageAndLog() {
+  using namespace domain::calibration;
+  FakeTimeSource source;
+  core::SoftwareClock clock(source);
+  core::ApplicationCore app(clock, 1000, 1000000);
+  auto order = jatThenFinishOrder(domain::JatType::EMIT_ULA);
+  order.segments[0].value = 60;
+  app.setInitialRouteOrder(order, true);
+  acceptNoon(app);
+  source.nowMs = 45000;
+  const auto index = app.eventRepository().count();
+  press(app, core::ButtonId::Point, core::ButtonEventType::Release);
+  press(app, core::ButtonId::Right);
+  press(app, core::ButtonId::Right);
+  source.nowMs = 120000;
+  app.tick(120000000);
+  app.handleDistancePulses({10, 0, 100000, 100000});
+  const auto count = app.eventRepository().count();
+  press(app, core::ButtonId::Down);
+  press(app, core::ButtonId::Down);
+  press(app, core::ButtonId::Down);
+  press(app, core::ButtonId::Right);
+  press(app, core::ButtonId::Down);
+  press(app, core::ButtonId::Right);
+  Profiles saved;
+  TEST_ASSERT_TRUE(app.takeCalibrationSaveRequest(saved));
+  TEST_ASSERT_TRUE(saved.active == Tire::TALVI);
+  app.completeCalibrationSave(true);
+  TEST_ASSERT_EQUAL_INT64(10000, app.competition().stageDistanceMillimeters());
+  TEST_ASSERT_EQUAL_INT64(10000, app.competition().segmentDistanceMillimeters());
+  TEST_ASSERT_EQUAL_UINT64(15, app.competition().totalPoints());
+  TEST_ASSERT_EQUAL_size_t(count, app.eventRepository().count());
+  TEST_ASSERT_EQUAL_INT64(15000, app.eventRepository().at(index)->deltaMs);
+}
+
+void testRoadBreakSinglePressDisplayUndoAndRestart() {
+  FakeTimeSource source;
+  core::SoftwareClock clock(source);
+  core::ApplicationCore app(clock, 1000, 1000000);
+  auto order = twoSegmentOrder(domain::SegmentType::TIME, 60,
+                               domain::SegmentType::SPEED, 36);
+  order.segments[1].pointTypeAtEnd = domain::PointType::NORMAL;
+  order.segments.push_back(segment(2, domain::SegmentType::TIME, 200));
+  order.segments.push_back(segment(3, domain::SegmentType::TIME, 300));
+  order.segments.push_back(segment(4, domain::SegmentType::SPEED, 36,
+                                   domain::PointType::FINISH_M));
+  app.setInitialRouteOrder(order, true);
+  acceptNoon(app);
+  source.nowMs = 55000;
+  press(app, core::ButtonId::Point, core::ButtonEventType::Release);
+  app.handleDistancePulses({500, 0, 1000, 1000});
+  press(app, core::ButtonId::Point, core::ButtonEventType::LongStart);
+  press(app, core::ButtonId::Down);
+  press(app, core::ButtonId::Right);
+  press(app, core::ButtonId::Right);
+  press(app, core::ButtonId::Up);
+  press(app, core::ButtonId::Up);
+  press(app, core::ButtonId::Right);
+  const auto view = app.displayModel().competition;
+  TEST_ASSERT_EQUAL_UINT16(4, view.currentSegment.endPointIndex);
+  TEST_ASSERT_EQUAL_UINT32(660, view.currentSegment.value);
+  TEST_ASSERT_EQUAL_UINT16(4, view.nextSegment.startPointIndex);
+  TEST_ASSERT_EQUAL_INT64(720000, app.competition().idealTimeMs());
+  domain::CompetitionEngine restored;
+  TEST_ASSERT_TRUE(restored.restoreProgress(order, app.competition().progressSnapshot(),
+                                            12UL * 3600000 + 55000, 0));
+  restored.pointReleased(660000);
+  TEST_ASSERT_EQUAL_UINT16(4, restored.currentSegmentIndex());
+  TEST_ASSERT_EQUAL_INT64(5000, restored.deltaMs());
+
+  source.nowMs = 715000;
+  const auto count = app.eventRepository().count();
+  press(app, core::ButtonId::Point, core::ButtonEventType::Release);
+  TEST_ASSERT_EQUAL_size_t(count + 1, app.eventRepository().count());
+  TEST_ASSERT_EQUAL_UINT16(3, app.eventRepository().at(count)->segmentIndex);
+  TEST_ASSERT_EQUAL_UINT16(4, app.competition().currentSegmentIndex());
+  TEST_ASSERT_NULL(app.competition().activeOverride());
+  TEST_ASSERT_EQUAL_INT64(0, app.competition().segmentDistanceMillimeters());
+  app.handleDistancePulses({10, 1000, 2000, 2000});
+  source.nowMs += 1000;
+  press(app, core::ButtonId::Left);
+  TEST_ASSERT_NOT_NULL(app.competition().activeOverride());
+  TEST_ASSERT_EQUAL_UINT16(1, app.competition().currentSegmentIndex());
+  TEST_ASSERT_EQUAL_INT64(510000, app.competition().segmentDistanceMillimeters());
+  TEST_ASSERT_EQUAL_INT64(4000, app.competition().deltaMs());
+  press(app, core::ButtonId::Point, core::ButtonEventType::Release);
+  TEST_ASSERT_EQUAL_INT64(720000, app.competition().idealTimeMs());
+  TEST_ASSERT_EQUAL_UINT16(4, app.competition().currentSegmentIndex());
+}
+
+void testRoadBreakEndsAtJatOrFinishWithoutSkippedProposals() {
+  for (auto end : {domain::PointType::JAT, domain::PointType::FINISH_M}) {
+    for (uint16_t seconds : {660, 1260, 1860}) {
+      auto order = mittisThenTimeOrder();
+      if (end == domain::PointType::JAT) {
+        order.competitionType = domain::CompetitionType::NON_EMIT;
+        order.segments[1].pointTypeAtEnd = end;
+        order.segments[1].hasJatType = true;
+        order.segments.push_back(segment(2, domain::SegmentType::TIME, 30,
+                                         domain::PointType::FINISH_M));
+      }
+      domain::CompetitionEngine engine;
+      activateAtNoon(engine, order);
+      domain::SegmentOverride request, accepted;
+      request.overrideType = domain::OverrideType::ROAD_BREAK;
+      request.endPointIndex = 2;
+      request.replacementDurationSeconds = seconds;
+      TEST_ASSERT_TRUE(engine.applyOverride(request, accepted));
+      const auto result = engine.pointReleased(660000, 1000, {12, 11, 0}, {});
+      TEST_ASSERT_TRUE(result == (end == domain::PointType::JAT
+          ? domain::PointResult::JAT_COMPLETED : domain::PointResult::FINISHED));
+      TEST_ASSERT_NULL(engine.activeOverride());
+      TEST_ASSERT_FALSE(engine.undoPoint(660001));
+      TEST_ASSERT_EQUAL_INT64((seconds - 660) * 1000LL, engine.finalDeltaMs());
+      TEST_ASSERT_EQUAL_UINT8(11, engine.stageResults().back().endClockTime.minute);
+      if (end == domain::PointType::JAT) {
+        TEST_ASSERT_EQUAL_UINT16(2, engine.currentSegmentIndex());
+        engine.dismissJatResult(660000);
+        TEST_ASSERT_TRUE(engine.acceptNextStageStart({12, 12, 0}, 43920000, 720000));
+        engine.addDistanceMillimeters(1);
+        TEST_ASSERT_EQUAL_INT64(30000, engine.idealTimeMs());
+      }
+    }
+  }
+}
+
+void testSingleRoadBreakAndMultiSegmentAdditionalOrder() {
+  for (auto kind : {domain::OverrideType::ROAD_BREAK,
+                    domain::OverrideType::ADDITIONAL_ORDER}) {
+    domain::CompetitionEngine engine;
+    activateAtNoon(engine, twoSegmentOrder(domain::SegmentType::TIME, 60,
+                                            domain::SegmentType::TIME, 30));
+    domain::SegmentOverride request, accepted;
+    request.overrideType = kind;
+    request.endPointIndex = kind == domain::OverrideType::ROAD_BREAK ? 1 : 2;
+    request.replacementDurationSeconds = 660;
+    TEST_ASSERT_TRUE(engine.applyOverride(request, accepted));
+    TEST_ASSERT_TRUE(engine.pointReleased(660000) == domain::PointResult::ADVANCED);
+    TEST_ASSERT_EQUAL_INT64(1, engine.currentSegmentIndex());
+    TEST_ASSERT_EQUAL_INT64(kind == domain::OverrideType::ROAD_BREAK ? 690000 : 660000,
+                            engine.idealTimeMs());
+  }
+}
+
 void testRunningTimeAdjustmentEditorAcceptsOrCancelsTenSecondSteps() {
   FakeTimeSource source;
   core::SoftwareClock clock(source);
@@ -628,9 +892,9 @@ void testMittisAcceptChangesOnlyFuturePulsesAndRejectKeepsOldFactor() {
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(core::Screen::MittisProposal),
                           static_cast<uint8_t>(app.screen()));
   press(app, core::ButtonId::Right);
-  uint32_t proposed = 0;
+  domain::calibration::Profiles proposed;
   TEST_ASSERT_TRUE(app.takeCalibrationSaveRequest(proposed));
-  TEST_ASSERT_EQUAL_UINT32(2000, proposed);
+  TEST_ASSERT_EQUAL_UINT32(2000, proposed.current());
   app.completeCalibrationSave(true);
   TEST_ASSERT_EQUAL_UINT32(2000, app.millimetersPerPulse());
   TEST_ASSERT_EQUAL_INT64(500000, app.trip1DistanceMillimeters());
@@ -649,6 +913,54 @@ void testMittisAcceptChangesOnlyFuturePulsesAndRejectKeepsOldFactor() {
   TEST_ASSERT_EQUAL_UINT16(1, reject.competition().currentSegmentIndex());
 }
 
+void testUnchangedMittisAcceptsWithoutFlashWrite() {
+  FakeTimeSource source;
+  core::SoftwareClock clock(source);
+  core::ApplicationCore app(clock, 1000, 1000000);
+  app.setInitialRouteOrder(mittisThenTimeOrder(), true);
+  acceptNoon(app);
+  app.handleDistancePulses({1000, 0, 100000, 100000});
+  press(app, core::ButtonId::Point, core::ButtonEventType::Release);
+  press(app, core::ButtonId::Right);
+  domain::calibration::Profiles saved;
+  TEST_ASSERT_FALSE(app.takeCalibrationSaveRequest(saved));
+  TEST_ASSERT_EQUAL_UINT16(1, app.competition().currentSegmentIndex());
+  TEST_ASSERT_FALSE(app.competition().mittisProposal().pending);
+}
+
+void testMittisAffectsOnlyActiveProfileAcrossRestart() {
+  using namespace domain::calibration;
+  for (bool accept : {false, true}) {
+    FakeTimeSource source;
+    core::SoftwareClock clock(source);
+    core::ApplicationCore app(clock, 1000, 1000000);
+    Profiles profiles;
+    profiles.active = Tire::TALVI;
+    profiles.factors[1] = 1020;
+    profiles.factors[2] = 980;
+    app.setInitialCalibration(profiles);
+    app.setInitialRouteOrder(mittisThenTimeOrder(1015), true);
+    acceptNoon(app);
+    app.handleDistancePulses({1000, 0, 100000, 100000});
+    press(app, core::ButtonId::Point, core::ButtonEventType::Release);
+    TEST_ASSERT_TRUE(app.displayModel().mittis.active == Tire::TALVI);
+    TEST_ASSERT_EQUAL_UINT32(1015, app.displayModel().mittis.proposedMillimetersPerPulse);
+    press(app, accept ? core::ButtonId::Right : core::ButtonId::Left);
+    TEST_ASSERT_EQUAL(accept, app.takeCalibrationSaveRequest(profiles));
+    if (accept) app.completeCalibrationSave(true);
+    TEST_ASSERT_EQUAL_INT64(1020000, app.competition().stageDistanceMillimeters());
+    TEST_ASSERT_EQUAL_UINT32(1000, profiles.factors[0]);
+    TEST_ASSERT_EQUAL_UINT32(980, profiles.factors[2]);
+    Profiles restored;
+    TEST_ASSERT_TRUE(decode(encode(profiles), restored));
+    core::ApplicationCore rebooted(clock, 1000, 1000000);
+    rebooted.setInitialCalibration(restored);
+    TEST_ASSERT_TRUE(rebooted.displayModel().calibration.active == Tire::TALVI);
+    rebooted.handleDistancePulses({100, 0, 100000, 100000});
+    TEST_ASSERT_EQUAL_INT64(accept ? 101500 : 102000, rebooted.trip1DistanceMillimeters());
+  }
+}
+
 void testMittisSaveFailureKeepsOldFactorAndPendingProposal() {
   FakeTimeSource source;
   core::SoftwareClock clock(source);
@@ -658,7 +970,7 @@ void testMittisSaveFailureKeepsOldFactorAndPendingProposal() {
   app.handleDistancePulses({500, 0, 1000, 1000});
   press(app, core::ButtonId::Point, core::ButtonEventType::Release);
   press(app, core::ButtonId::Right);
-  uint32_t proposed = 0;
+  domain::calibration::Profiles proposed;
   TEST_ASSERT_TRUE(app.takeCalibrationSaveRequest(proposed));
   app.completeCalibrationSave(false);
   TEST_ASSERT_EQUAL_UINT32(1000, app.millimetersPerPulse());
@@ -1609,6 +1921,14 @@ void testCompetitionProgressPreservesActiveOverride() {
 
 int main(int, char**) {
   UNITY_BEGIN();
+  RUN_TEST(testEmitMlaUlaWaitForDepartureEvenWithMovementOrRestart);
+  RUN_TEST(testUndoKeepsSignedTravelAndIndependentTripReset);
+  RUN_TEST(testJatAndFinishKeepRawDeltasAndScoreOnlyExcess);
+  RUN_TEST(testRoadBreakCheckpointAfterJatKeepsNextStage);
+  RUN_TEST(testSwitchingEqualProfilesPreservesScoredStageAndLog);
+  RUN_TEST(testRoadBreakSinglePressDisplayUndoAndRestart);
+  RUN_TEST(testRoadBreakEndsAtJatOrFinishWithoutSkippedProposals);
+  RUN_TEST(testSingleRoadBreakAndMultiSegmentAdditionalOrder);
   RUN_TEST(testWaitStartPositiveAndAutomaticStart);
   RUN_TEST(testPastStartAndMidnightTimeline);
   RUN_TEST(testTimeSegmentsRemainCumulative);
@@ -1633,6 +1953,8 @@ int main(int, char**) {
   RUN_TEST(testRunningTimeAdjustmentEditorAcceptsOrCancelsTenSecondSteps);
   RUN_TEST(testApplicationPointAndTripResetIntegration);
   RUN_TEST(testMittisAcceptChangesOnlyFuturePulsesAndRejectKeepsOldFactor);
+  RUN_TEST(testUnchangedMittisAcceptsWithoutFlashWrite);
+  RUN_TEST(testMittisAffectsOnlyActiveProfileAcrossRestart);
   RUN_TEST(testMittisSaveFailureKeepsOldFactorAndPendingProposal);
   RUN_TEST(testMittisResolutionContinuesIntoJatFlow);
   RUN_TEST(testMannedJatUsesRightAndPointIsIgnoredDuringStartEdit);

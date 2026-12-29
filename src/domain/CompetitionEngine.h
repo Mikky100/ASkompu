@@ -38,6 +38,7 @@ struct PointUndoSnapshot {
   uint16_t segmentIndex = 0;
   int64_t segmentDistanceMillimeters = 0;
   int64_t idealBeforeSegmentMs = 0;
+  bool restoreRoadBreak = false;
   uint64_t deadlineMonotonicMs = 0;
   bool valid = false;
 };
@@ -105,6 +106,9 @@ class CompetitionEngine {
   CompetitionState state() const { return state_; }
   const RouteOrder* routeOrder() const { return active_ ? &order_ : nullptr; }
   uint16_t currentSegmentIndex() const { return currentSegmentIndex_; }
+  bool roadBreakActive() const {
+    return hasActiveOverride_ && activeOverride_.overrideType == OverrideType::ROAD_BREAK;
+  }
   const SegmentDefinition* currentSegment() const;
   const SegmentDefinition* nextSegment() const;
   int64_t realTimeMs() const { return realTimeMs_; }
@@ -137,6 +141,8 @@ class CompetitionEngine {
   uint16_t nextJatOrFinishPointIndex(uint16_t startSegmentIndex) const;
 
  private:
+  bool hasTimedEmitDeparture() const;
+  void prepareRoadBreak();
   int64_t activeSegmentIdealMs() const;
   PointResult completeCurrentPoint(uint64_t monotonicMs);
   PointResult finishJat(uint64_t monotonicMs,
@@ -175,6 +181,7 @@ class CompetitionEngine {
   EventClockTime acceptedStartClockTime_;
   bool hasActiveOverride_ = false;
   SegmentOverride activeOverride_;
+  SegmentDefinition roadBreakSegment_;
   int64_t overrideIdealBeforeMs_ = 0;
   std::vector<StageResult> stageResults_;
   uint64_t restoredStagePoints_ = 0;

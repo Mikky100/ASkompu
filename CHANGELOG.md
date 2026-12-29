@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## 0.1.3 — 2026-12-29
+
+- Start the first post-ULA/MLA interval at the accepted departure, including
+  after a restart. Added regression coverage for the gap in 0.1.2 (#6).
+- Preserve signed travel and independent trip resets when undoing a point (#13).
+- Show and complete the full road break with one return-point press, including
+  JAT, finish, undo and checkpoint recovery (#14).
+- Apply the inclusive ±10 s allowance once per JAT and finish. Keep actual
+  deltas in results and events (#15).
+- Store three independent tire calibrations and the active selection together.
+  Migrate the previous calibration to SORA and switch the pulse filter
+  without revaluing pulses queued during a write (#16).
+- Prevent the diagnostic entry press from also freezing pulse history (#9).
+  Poll the GPIO42 foot reset every 5 ms between other tasks (#10).
+- Expanded display wake, precision, rollover and 10,000-pulse tests (#7–9,
+  #12). Retained the combined route editor choice (#11).
+
+See [verification and remaining hardware checks](docs/releases/0.1.3.md).
+
 ## 0.1.2 — Verified prototype
 
 - Built the release on top of the latest conversation worktree instead of the

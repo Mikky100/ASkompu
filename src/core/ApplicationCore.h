@@ -37,7 +37,7 @@ class ApplicationCore {
   ApplicationCore(Clock& clock, uint32_t millimetersPerPulse,
                   uint32_t zeroSpeedTimeoutUs);
 
-  void setInitialMillimetersPerPulse(uint32_t millimetersPerPulse);
+  void setInitialCalibration(const domain::calibration::Profiles& profiles);
   void handleButton(const ButtonEvent& event);
   void handleDistancePulses(const DistancePulseEvent& event);
   void handleReverseSignal(const ReverseSignalEvent& event);
@@ -67,7 +67,7 @@ class ApplicationCore {
   bool displayOn() const { return displayOn_; }
   void wakeDisplay() { displayOn_ = true; }
 
-  bool takeCalibrationSaveRequest(uint32_t& millimetersPerPulse);
+  bool takeCalibrationSaveRequest(domain::calibration::Profiles& profiles);
   void completeCalibrationSave(bool succeeded);
   void setInitialRouteOrder(const domain::RouteOrder& order,
                             bool active = false);
@@ -101,7 +101,7 @@ class ApplicationCore {
   int64_t trip1DistanceMillimeters() const { return trip1DistanceMm_; }
   int64_t trip2DistanceMillimeters() const { return trip2DistanceMm_; }
   uint64_t totalPulseCount() const { return totalPulseCount_; }
-  uint32_t millimetersPerPulse() const { return millimetersPerPulse_; }
+  uint32_t millimetersPerPulse() const { return calibration_.current(); }
   bool manualSubtractActive() const { return manualSubtractActive_; }
   Screen screen() const { return screen_; }
   MenuPage menuPage() const { return menuPage_; }
@@ -131,8 +131,8 @@ class ApplicationCore {
   void handleMenu(const ButtonEvent& event);
   void handleCalibration(const ButtonEvent& event);
   void handleMittisProposal(const ButtonEvent& event);
-  void completeMittisPoint(domain::PointResult result,
-                           uint16_t endedSegment);
+  void acceptMittisCalibration();
+  void completePoint(domain::PointResult result, uint16_t endedSegment);
   void handleJatResult(const ButtonEvent& event);
   void handleStartTimeEdit(const ButtonEvent& event);
   void beginJatStartTimeEdit();
@@ -171,8 +171,9 @@ class ApplicationCore {
   domain::RamEventRepository eventRepository_;
   domain::CompetitionSettings competitionSettings_;
   uint32_t zeroSpeedTimeoutUs_;
-  uint32_t millimetersPerPulse_;
-  uint32_t editedMillimetersPerPulse_;
+  domain::calibration::Profiles calibration_;
+  domain::calibration::Profiles calibrationDraft_;
+  bool editingFactor_ = false;
   domain::TextColor textColor_ = domain::TextColor::WHITE;
   domain::TextColor editedTextColor_ = domain::TextColor::WHITE;
   bool textColorSavePending_ = false;

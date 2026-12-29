@@ -18,7 +18,8 @@ class PulseInput {
   PulseInput(uint8_t pin, uint8_t inputMode, int interruptMode);
 
   void begin();
-  void setMinimumPulseIntervalUs(uint32_t minimumIntervalUs);
+  // Switch filters and return pending pulses accepted under the old one.
+  PulseSnapshot changeMinimumInterval(uint32_t minimumIntervalUs);
   PulseSnapshot consumeSnapshot(bool resetDiagnostics = false);
   void recordDelivered(uint32_t count);
   PulseDiagnosticsSnapshot diagnostics();
@@ -28,6 +29,7 @@ class PulseInput {
  private:
   static void IRAM_ATTR interruptHandler(void* argument);
   void IRAM_ATTR onPulse();
+  PulseSnapshot drainLocked();
 
   PulseDiagnostics diagnostics_;
   const uint8_t pin_;

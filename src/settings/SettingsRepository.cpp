@@ -10,7 +10,8 @@ namespace {
 
 constexpr char PREFERENCES_NAMESPACE[] = "askompu";
 constexpr char SCHEMA_VERSION_KEY[] = "schemaVersion";
-constexpr char CALIBRATION_KEY[] = "mmPerPulseFixed";
+constexpr char LEGACY_CALIBRATION_KEY[] = "mmPerPulseFixed";
+constexpr char TIRE_PROFILES_KEY[] = "tireProfilesV1";
 constexpr char TEXT_COLOR_KEY[] = "textColor";
 constexpr char LATE_FACTOR_KEY[] = "lateFactor";
 constexpr char EARLY_FACTOR_KEY[] = "earlyFactor";
@@ -28,21 +29,27 @@ constexpr char INTERNAL_RESET_TARGET_KEY[] = "intTripReset";
 
 CalibrationLoadResult SettingsRepository::loadCalibration() const {
   Preferences preferences;
-  if (!preferences.begin(PREFERENCES_NAMESPACE, true)) {
-    return {CalibrationConfig::DEFAULT_MILLIMETERS_PER_PULSE, true};
+  domain::calibration::Profiles profiles;
+  if (!preferences.begin(PREFERENCES_NAMESPACE, true))
+    return {profiles, true};
+
+  domain::calibration::ProfileRecord record{};
+  const size_t size = sizeof(record);
+  const bool loaded = preferences.getBytesLength(TIRE_PROFILES_KEY) == size &&
+      preferences.getBytes(TIRE_PROFILES_KEY, record.data(), size) == size &&
+      domain::calibration::decode(record, profiles);
+  if (loaded) {
+    preferences.end();
+    return {profiles, false};
   }
 
-  const uint16_t schemaVersion = preferences.getUShort(SCHEMA_VERSION_KEY, 0);
-  const uint32_t storedValue = preferences.getUInt(CALIBRATION_KEY, 0);
+  // Migrate on the first accepted change, keeping boot read-only and the
+  // shared settings schema (including display and scoring) untouched.
+  const uint16_t schema = preferences.getUShort(SCHEMA_VERSION_KEY, 0);
+  const uint32_t legacy = preferences.getUInt(LEGACY_CALIBRATION_KEY, 0);
   preferences.end();
-
-  const bool valid =
-      (schemaVersion == 1 || schemaVersion == 2 ||
-       schemaVersion == CalibrationConfig::SETTINGS_SCHEMA_VERSION) &&
-      domain::calibration::isValid(storedValue);
-  return {valid ? storedValue
-                : CalibrationConfig::DEFAULT_MILLIMETERS_PER_PULSE,
-          !valid};
+  const bool migrated = domain::calibration::loadLegacy(schema, legacy, profiles);
+  return {profiles, !migrated};
 }
 
 TextColorLoadResult SettingsRepository::loadTextColor() const {
@@ -77,34 +84,16 @@ bool SettingsRepository::saveTextColor(domain::TextColor color) const {
   return schemaWritten && colorWritten;
 }
 
-bool SettingsRepository::saveCalibration(uint32_t millimetersPerPulse) const {
-  if (!domain::calibration::isValid(millimetersPerPulse)) {
-    return false;
-  }
-
+bool SettingsRepository::saveCalibration(
+    const domain::calibration::Profiles& profiles) const {
+  if (!profiles.valid()) return false;
   Preferences preferences;
-  if (!preferences.begin(PREFERENCES_NAMESPACE, false)) {
-    return false;
-  }
-
-  const bool alreadyStored =
-      preferences.getUShort(SCHEMA_VERSION_KEY, 0) ==
-          CalibrationConfig::SETTINGS_SCHEMA_VERSION &&
-      preferences.getUInt(CALIBRATION_KEY, 0) == millimetersPerPulse;
-  if (alreadyStored) {
-    preferences.end();
-    return true;
-  }
-
-  const bool schemaWritten =
-      preferences.putUShort(SCHEMA_VERSION_KEY,
-                            CalibrationConfig::SETTINGS_SCHEMA_VERSION) ==
-      sizeof(uint16_t);
-  const bool calibrationWritten =
-      preferences.putUInt(CALIBRATION_KEY, millimetersPerPulse) ==
-      sizeof(uint32_t);
+  if (!preferences.begin(PREFERENCES_NAMESPACE, false)) return false;
+  const auto record = domain::calibration::encode(profiles);
+  const bool saved = preferences.putBytes(TIRE_PROFILES_KEY, record.data(),
+                                           sizeof(record)) == sizeof(record);
   preferences.end();
-  return schemaWritten && calibrationWritten;
+  return saved;
 }
 
 CompetitionSettingsLoadResult SettingsRepository::loadCompetitionSettings()

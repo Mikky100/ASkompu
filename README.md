@@ -1,10 +1,8 @@
 # ASkompu multi-board application shell
 
-Current release: **0.1.2 (prototype)**. This version continues from the latest
-conversation implementation and incorporates GitHub issues 6–11. ASkompu is a
-release for hardware and in-car evaluation. It is not yet a production-ready
-or safety-certified navigation instrument; see [CHANGELOG.md](CHANGELOG.md) for
-the implemented scope and known limitations.
+[ASkompu 0.1.3](https://github.com/Mikky100/ASkompu/releases/tag/0.1.3)
+is a prototype for hardware and in-car evaluation. See the
+[release notes](docs/releases/0.1.3.md) for changes and verification limits.
 
 This branch contains a hardware-independent ASkompu application shell and two
 main-computer display ports: the 320x170 LilyGO T-Display S3 and an ESP32-S3
@@ -17,11 +15,26 @@ TIME, SPEED and MITTIS calculation, start waiting, normal points, immediate
 point undo, JAT stages, finish, scoring, AT, additional orders and road breaks
 run in RAM. JAT supports `MANNED_JAT`, `EMIT_JAT_OFFSET`, `EMIT_MLA` and
 `EMIT_ULA`, including their start-time proposals and physical stage-distance
-zero points. At JAT the completed delta is stored for scoring. `EMIT_JAT_OFFSET`
+zero points. Each MLA/ULA interval starts at the accepted departure time,
+even if the vehicle moves during the countdown or stays still at departure.
+At JAT the completed delta is stored for scoring. `EMIT_JAT_OFFSET`
 accepts the exact arrival time plus the route-order offset automatically,
 including seconds and midnight rollover; the other JAT types retain their
 documented edit/accept flow. MITTIS calibration proposals use integer arithmetic and a changed
 factor affects only future pulses.
+
+Undoing a normal point within three seconds adds the signed distance driven
+since the point to the restored interval. Trips retain independent resets.
+For a road break, the current field shows the entire range and its replacement
+time. Press Point once at the indicated return point. The intervening points
+are skipped, including any MITTIS. A return at JAT or finish closes the stage.
+Additional orders retain their intermediate point confirmations.
+
+JAT and finish each allow ten seconds in either direction. A stage delta is
+truncated to whole seconds before the allowance is subtracted. Only the excess
+scores points (early ×3, late ×1 by default). A JAT at +15 s and a finish at
+−20 s total 25 points. The clock, delta and event log keep the actual deviation.
+This estimate excludes AT penalties and other official scoring rules.
 
 At the start of every MITTIS segment, Trip 1 resets. Its displayed value stays
 at zero for ten seconds while the internal Trip 1 and competition calculations
@@ -57,9 +70,10 @@ normal non-blocking loop.
 
 After time acceptance the basic view shows:
 
-- Trip 1 and `HH:MM:SS` in two large fixed top-row regions, using the same
-  visual size and selected text color; Trip 2 remains available to the domain,
-  diagnostics and reset input but is hidden from the basic view;
+- Trip 1, Trip 2 or both side by side, plus `HH:MM:SS`. Below 10 km,
+  1.5 continuous seconds above 31 km/h switch the trip display to 10 m
+  resolution. The reverse transition requires 1.5 seconds below 29 km/h.
+  Display truncation leaves the underlying millimetres intact.
 - while a competition is active, current segment, right-aligned delta, and next
   segment in fixed left/centre/right regions; point zero is formatted as `L`
   and the finish as `M`; the segment label is `JAT`, `MAALI`, or `MITTIS` as
@@ -88,7 +102,7 @@ Left returns, Right opens or accepts,
 and a long Left abandons the current non-startup UI operation and returns to the
 basic view.
 
-Button edges are captured by interrupts with 12 ms debounce. Right uses a
+Button edges are captured by interrupts with 12 ms debounce (5 ms for GPIO42). Right uses a
 180 ms accepted-press guard and its
 normal navigation action is dispatched only after a complete stable release,
 so one noisy physical press cannot advance two input fields. A dispatched UI
@@ -106,20 +120,24 @@ workflow; unavailable unrelated items remain visible but dimmed.
 |---|---|---|
 | Ajomääräys | Unified creation, browsing, editing, and confirmed replacement | Implemented |
 | Kello | Direct clock editing | Implemented |
-| Kerroin | Direct mm/pulse calibration editing | Implemented; a long-repeat step changes the value by 10 instead of 1 |
+| Kerroin | SORA, TALVI, ASFALTTI | Select a tire set or edit its mm/pulse value |
 | Pisteet ja tapahtumat | Jaksojen pisteet, Tapahtumat | Implemented from the current RAM event/result data; stage browsing also shows the total |
 | Näyttöasetukset | Kirkkaus, Tekstin väri, Näyttöselitteet | Persistent 10...100% PWM brightness, white/red/green text color, and label visibility are implemented |
-| Tripit | Nollaa Trip 1, Nollaa Trip 2, Ulkoinen trip | Both resets work; external display source needs its hardware/protocol adapter |
-| Järjestelmä | Diagnostiikka, Debug, Painikeasetukset, Muut asetukset | Diagnostics and persistent Debug speed work; button/system settings are not implemented |
+| Tripit | Näytä, Ulk.nollaus, Sis.nollaus, Nollaa Trip 1, Nollaa Trip 2 | Display mode and reset targets persist |
+| Järjestelmä | Diagnostiikka, Debug, Painikeasetukset | Pulse diagnostics, debug speed and the session-only physical power switch |
+| Sammuta näyttö | Last item, selected first with Up | Turns off lighting until any button is pressed. Computation continues. |
 
-Calibration editing uses a draft value. Left cancels without changing the
-active value or requesting a write. Right accepts; an unchanged value requests
-no NVS write, and one changed accepted value requests one controlled write.
+Under `KERROIN`, the top line always shows the active tire set and factor.
+Browse with Up/Down. Press Right on another set to activate it, or on the
+current set to edit the bracketed value. Short steps change it by 1, repeat
+steps by 10. Right saves, Left cancels. An accepted MITTIS proposal updates
+only the active tire set.
+
 Time editing uses the startup editor semantics, but cancel preserves the old
 clock and acceptance resets seconds to `00` without touching NVS.
 
-Trip resets have no confirmation. In the LilyGO test profile GPIO11 resets only
-Trip 2; Trip 1 and foot reset remain core operations but have no physical GPIO.
+Menu resets show a brief confirmation. In the LilyGO test profile GPIO11 resets
+the selected external target (Trip 1 by default). Trip 1 and foot reset remain core operations but have no physical GPIO.
 GPIO14 is exclusively the Point button. Neither reset changes total pulse
 count, competition distance, or speed calculation.
 
@@ -133,6 +151,15 @@ speed, last-pulse age and zero-timeout state, current UI state, software-clock
 state/time, and elapsed time since clock acceptance. Left closes it. Opening or
 viewing diagnostics does not reset trips, change settings, stop the clock, or
 stop pulse processing.
+
+Press Right in diagnostics for the pulse view. Down or serial `r` resets
+only the diagnostic session. Right or serial `p` freezes the last 32 edge
+samples and streams the report over USB. A gap at least 1.8 times the previous
+accepted interval can freeze the history automatically. Compare observed
+interrupt edges with accepted plus rejected counts, then compare accepted and
+delivered counts after draining the queue. Check overflow flags, overwrites
+and skipped samples before interpreting the data. A longer interval may
+reflect slowing down. The device cannot count edges the ISR never observed.
 
 ## Route-order creation, editing, and storage
 
@@ -190,7 +217,7 @@ import adapter.
 - `src/input/` adapts active-low buttons, the reverse level, and
   interrupt-driven pulses. Button CHANGE interrupts timestamp edges into small
   per-button queues; debounce, short/long-press interpretation and application
-  calls stay outside the ISR. `ButtonInterpreter` and the 12 ms
+  calls stay outside the ISR. `ButtonInterpreter` and the 20 ms
   continuous-level `StableSignalFilter` are native-testable.
 - `src/ports/ArduinoClock.h` is the `millis()`/`micros()` adapter.
 - `include/board/` selects one GPIO/display profile from the PlatformIO build
@@ -271,9 +298,11 @@ last pulse.
 
 Calibration is stored in millimetres per pulse. The default is `1000`, the step
 is `1`, and the validated technical range is `1...100000`. A change affects
-only future pulses. The existing Preferences namespace and keys remain
-`askompu`, `schemaVersion`, and `mmPerPulseFixed`. Missing, incompatible, or
-out-of-range storage falls back safely to `1000 mm/pulse`.
+only future pulses. The versioned `askompu/tireProfilesV1` record stores
+the active index and three validated values together. The old
+`mmPerPulseFixed` value from settings schemas 1–3 initializes SORA.
+The other tires start at 1000 mm/pulse. The first accepted change writes
+the record. A failed write keeps the previous profile and filter active.
 
 The hardware pulse interrupt rejects edges that would imply more than
 200 km/h. Its minimum accepted pulse interval is recalculated from the active
@@ -341,7 +370,8 @@ edge so the external pull-up/RC network's slower rising edge cannot create
 timing jitter. The current hardware assumption is a 220 ohm series resistor,
 4.7 kohm pull-up and the still-installed 330 nF capacitor; firmware does not
 assume the proposed 100 nF capacitor is already fitted.
-GPIO8 is the active-low light-switch input. Closing it to GND enables GPIO9
+GPIO8 is the active-low light-switch input. It defaults to disabled at boot.
+Once enabled in `PAINIKEASETUKSET`, closing it to GND enables GPIO9
 PWM for both the display backlight and the keyboard-LED transistor described
 by the prototype wiring; opening it turns both light loads off while the ESP32,
 clock, pulses and competition calculation continue running. The input uses a
@@ -372,7 +402,7 @@ but normal firmware diagnostics are directed to native USB CDC.
 3. Confirm the module really contains an ILI9488 and verify 480x320 landscape
    orientation, RGB order, inversion and full-screen
    refresh without tearing or a persistent blank screen.
-4. Verify that grounding GPIO8 enables GPIO9 PWM and opening GPIO8 disables
+4. Enable the session power switch. Check that grounding GPIO8 enables GPIO9 PWM and opening GPIO8 disables
    the display backlight and keyboard LEDs without stopping the clock or pulse
    calculation.
 5. Exercise every top-row value and `-1234`, `0`, `+1234` delta values; confirm
@@ -406,7 +436,7 @@ but normal firmware diagnostics are directed to native USB CDC.
 
 All buttons use active LOW with internal pull-ups. Reverse is a continuous
 active-LOW input with a 20 ms stability filter; its stable value is sampled
-before each pulse batch. Point long-press starts at 1200 ms without repeat, and
+before each pulse batch. The current firmware recognizes a long Point press at 2000 ms without repeat, and
 its release cannot also create a short point. Trip 1 reset and foot reset are
 not physically connected in this profile. RTC hardware, external trip display
 and fully persistent crash-safe event storage remain unavailable. A
@@ -428,7 +458,7 @@ start point. Trip 2 is never reset by JAT automation.
    wraps, long lists scroll, disabled rows cannot be activated, and Left returns.
 5. Edit time from the menu: cancel must preserve it; accept must reset seconds
    to `00` and continue from the acceptance instant.
-6. Open calibration, test cancel, unchanged accept, changed successful save,
+6. Open `KERROIN`, select a profile, test cancel, unchanged accept, successful save,
    failed-save indication, and persistence after a power cycle.
 7. Press GPIO11 and verify only Trip 2 resets. Confirm GPIO14 never resets or
    pauses Trip 1 accumulation.
@@ -449,7 +479,7 @@ start point. Trip 2 is never reset by JAT automation.
     decrease while displayed speed remains positive; release it and verify
     distance increases without losing a pulse batch.
 14. Verify a short GPIO14 press advances one point on release and a press longer
-    than 1200 ms opens `LISAMAARAYS` / `TIEKATKO` without creating a point.
+    than 2000 ms opens `LISAMAARAYS` / `TIEKATKO` without creating a point.
 15. Drive a MITTIS interval, verify the old/new factor prompt, reject once,
     accept once, power-cycle, and confirm only the accepted factor persists.
 16. Verify AT shows the press time, a second AT hides it without creating or

@@ -872,7 +872,7 @@ void testMenuTimeEditCancelAndAccept() {
   fixture.timeSource.advance(2500);
   press(fixture.application, core::ButtonId::Right);
   assertClock(fixture.clock.now(), 12, 35, 0);
-  uint32_t ignored = 0;
+  domain::calibration::Profiles ignored;
   TEST_ASSERT_FALSE(fixture.application.takeCalibrationSaveRequest(ignored));
 }
 
@@ -932,6 +932,85 @@ void testDiagnosticsContainsStatesAndDoesNotMutateDomain() {
                           static_cast<uint8_t>(fixture.application.menuPage()));
 }
 
+void testProfileMigrationValidationAndRoundTrip() {
+  using namespace domain::calibration;
+  Profiles profiles;
+  TEST_ASSERT_FALSE(loadLegacy(0, 212, profiles));
+  TEST_ASSERT_FALSE(loadLegacy(3, 0, profiles));
+  TEST_ASSERT_FALSE(loadLegacy(4, 212, profiles));
+  for (uint16_t schema : {1, 2, 3}) {
+    TEST_ASSERT_TRUE(loadLegacy(schema, 212, profiles));
+    TEST_ASSERT_TRUE(profiles.active == Tire::SORA);
+    TEST_ASSERT_EQUAL_UINT32(212, profiles.current());
+    TEST_ASSERT_EQUAL_UINT32(1000, profiles.factors[1]);
+    TEST_ASSERT_EQUAL_UINT32(1000, profiles.factors[2]);
+  }
+  profiles.active = Tire::ASFALTTI;
+  profiles.setCurrent(980);
+  auto record = encode(profiles);
+  Profiles restored;
+  TEST_ASSERT_TRUE(decode(record, restored));
+  TEST_ASSERT_TRUE(restored.active == Tire::ASFALTTI);
+  TEST_ASSERT_EQUAL_UINT32(980, restored.current());
+  TEST_ASSERT_EQUAL_UINT32(212, restored.factors[0]);
+  record[0] = 256;
+  TEST_ASSERT_FALSE(decode(record, restored));
+  record[0] = 0;
+  record[2] = 100001;
+  TEST_ASSERT_FALSE(decode(record, restored));
+  TEST_ASSERT_EQUAL_UINT32(980, restored.current());
+}
+
+void testTireProfileBrowseCancelFailedSaveAndFuturePulses() {
+  using namespace domain::calibration;
+  Fixture fixture;
+  auto& app = fixture.application;
+  Profiles profiles(1000);
+  profiles.factors[1] = 1020;
+  profiles.factors[2] = 980;
+  app.setInitialCalibration(profiles);
+  acceptStartupTime(fixture, 0, 0);
+  openMainAt(fixture, 2);
+  press(app, core::ButtonId::Right);
+  press(app, core::ButtonId::Up);
+  TEST_ASSERT_TRUE(app.displayModel().calibration.selected == Tire::ASFALTTI);
+  TEST_ASSERT_TRUE(app.displayModel().calibration.active == Tire::SORA);
+  pulse(app, 2, 100000, 200000, 200000);
+  press(app, core::ButtonId::Left);
+  TEST_ASSERT_FALSE(app.takeCalibrationSaveRequest(profiles));
+  TEST_ASSERT_EQUAL_UINT32(1000, app.millimetersPerPulse());
+  press(app, core::ButtonId::Right);
+  press(app, core::ButtonId::Down);
+  press(app, core::ButtonId::Right);
+  TEST_ASSERT_TRUE(app.takeCalibrationSaveRequest(profiles));
+  TEST_ASSERT_TRUE(profiles.active == Tire::TALVI);
+  app.completeCalibrationSave(false);
+  TEST_ASSERT_TRUE(app.displayModel().calibration.saveFailed);
+  TEST_ASSERT_TRUE(app.displayModel().calibration.active == Tire::SORA);
+  TEST_ASSERT_EQUAL_UINT32(1000, app.millimetersPerPulse());
+  press(app, core::ButtonId::Right);
+  TEST_ASSERT_TRUE(app.takeCalibrationSaveRequest(profiles));
+  pulse(app, 1, 200000, 300000, 300000);
+  app.completeCalibrationSave(true);
+  TEST_ASSERT_TRUE(app.displayModel().calibration.active == Tire::TALVI);
+  TEST_ASSERT_EQUAL_UINT32(1020, app.millimetersPerPulse());
+  TEST_ASSERT_EQUAL_INT64(3000, app.trip1DistanceMillimeters());
+  pulse(app, 1, 300000, 400000, 400000);
+  TEST_ASSERT_EQUAL_INT64(4020, app.trip2DistanceMillimeters());
+  TEST_ASSERT_FLOAT_WITHIN(0.01F, 36.72F, app.displayModel().speedKmh);
+  TEST_ASSERT_EQUAL_UINT32(18360, input::minimumPulseIntervalUs(
+      app.displayModel().pulseDiagnosticCalibration, 200));
+  press(app, core::ButtonId::Right);
+  press(app, core::ButtonId::Right);
+  press(app, core::ButtonId::Down);
+  press(app, core::ButtonId::Right);
+  TEST_ASSERT_TRUE(app.takeCalibrationSaveRequest(profiles));
+  TEST_ASSERT_EQUAL_UINT32(1000, profiles.factors[0]);
+  TEST_ASSERT_EQUAL_UINT32(1019, profiles.factors[1]);
+  TEST_ASSERT_EQUAL_UINT32(980, profiles.factors[2]);
+  app.completeCalibrationSave(true);
+}
+
 void testCalibrationValidationStepAndFallback() {
   TEST_ASSERT_FALSE(domain::calibration::isValid(0));
   TEST_ASSERT_TRUE(domain::calibration::isValid(
@@ -947,20 +1026,23 @@ void testCalibrationMenuCancelUnchangedAndChangedSave() {
   Fixture fixture;
   acceptStartupTime(fixture, 0, 0);
   openMainAt(fixture, 2);
-  press(fixture.application, core::ButtonId::Right);
+  press(fixture.application, core::ButtonId::Right);  // profile
+  press(fixture.application, core::ButtonId::Right);  // edit active factor
   press(fixture.application, core::ButtonId::Up);
   press(fixture.application, core::ButtonId::Left);
-  uint32_t value = 0;
+  domain::calibration::Profiles value;
   TEST_ASSERT_FALSE(fixture.application.takeCalibrationSaveRequest(value));
   TEST_ASSERT_EQUAL_UINT32(1000, fixture.application.millimetersPerPulse());
+  press(fixture.application, core::ButtonId::Right);
   press(fixture.application, core::ButtonId::Right);
   press(fixture.application, core::ButtonId::Right);  // unchanged accept
   TEST_ASSERT_FALSE(fixture.application.takeCalibrationSaveRequest(value));
   press(fixture.application, core::ButtonId::Right);
+  press(fixture.application, core::ButtonId::Right);
   press(fixture.application, core::ButtonId::Up);
   press(fixture.application, core::ButtonId::Right);
   TEST_ASSERT_TRUE(fixture.application.takeCalibrationSaveRequest(value));
-  TEST_ASSERT_EQUAL_UINT32(1001, value);
+  TEST_ASSERT_EQUAL_UINT32(1001, value.current());
   fixture.application.completeCalibrationSave(true);
   TEST_ASSERT_EQUAL_UINT32(1001, fixture.application.millimetersPerPulse());
 }
@@ -969,7 +1051,8 @@ void testCalibrationLongRepeatUsesTenUnitStep() {
   Fixture fixture;
   acceptStartupTime(fixture, 0, 0);
   openMainAt(fixture, 2);
-  press(fixture.application, core::ButtonId::Right);
+  press(fixture.application, core::ButtonId::Right);  // profile
+  press(fixture.application, core::ButtonId::Right);  // edit active factor
   fixture.application.handleButton(
       button(core::ButtonId::Up, core::ButtonEventType::LongRepeat));
   TEST_ASSERT_EQUAL_UINT32(
@@ -1016,10 +1099,11 @@ void testCalibrationSaveFailureStaysInEditor() {
   Fixture fixture;
   acceptStartupTime(fixture, 0, 0);
   openMainAt(fixture, 2);
-  press(fixture.application, core::ButtonId::Right);
+  press(fixture.application, core::ButtonId::Right);  // profile
+  press(fixture.application, core::ButtonId::Right);  // edit active factor
   press(fixture.application, core::ButtonId::Up);
   press(fixture.application, core::ButtonId::Right);
-  uint32_t value = 0;
+  domain::calibration::Profiles value;
   TEST_ASSERT_TRUE(fixture.application.takeCalibrationSaveRequest(value));
   fixture.application.completeCalibrationSave(false);
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(core::Screen::CalibrationEdit),
@@ -1618,6 +1702,141 @@ void testMainMenuShutdownIsFirstFromUpAndPowerButtonIsSessionOnly() {
   TEST_ASSERT_TRUE(rebooted.application.displayOn());
 }
 
+void testAllButtonsWakeAndDistanceContinuesWithDisplayOff() {
+  for (auto id : {core::ButtonId::Up, core::ButtonId::Down, core::ButtonId::Left,
+                  core::ButtonId::Right, core::ButtonId::At, core::ButtonId::Point,
+                  core::ButtonId::FootReset, core::ButtonId::Trip1Reset,
+                  core::ButtonId::Trip2Reset}) {
+    Fixture fixture;
+    auto& app = fixture.application;
+    app.setInitialRouteOrder(makeOrder(domain::CompetitionType::NON_EMIT), true);
+    acceptStartupTime(fixture, 0, 0);
+    press(app, core::ButtonId::Up);
+    press(app, core::ButtonId::Right);
+    pulse(app, 10, 900000, 1000000, 1000000);
+    fixture.timeSource.advance(1000);
+    app.tick(1000000);
+    TEST_ASSERT_FALSE(app.displayOn());
+    TEST_ASSERT_EQUAL_INT64(10000, app.competition().stageDistanceMillimeters());
+    TEST_ASSERT_EQUAL_INT64(59000, app.competition().deltaMs());
+    press(app, id);
+    TEST_ASSERT_TRUE(app.displayOn());
+  }
+}
+
+void testTripPrecisionResetsInterruptedDelayAndFormatsBothSigns() {
+  domain::TripPrecision precision;
+  for (float speed : {29.0F, 30.0F, 31.0F}) {
+    precision.update(32, 0);
+    precision.update(speed, 1499);
+    precision.update(32, 1500);
+    precision.update(32, 2999);
+    TEST_ASSERT_FALSE(precision.tenMeters());
+    precision.update(32, 3000);
+    TEST_ASSERT_TRUE(precision.tenMeters());
+    precision.update(28, 3100);
+    precision.update(speed, 4599);
+    precision.update(28, 4600);
+    precision.update(28, 6099);
+    TEST_ASSERT_TRUE(precision.tenMeters());
+    precision.update(28, 6100);
+    TEST_ASSERT_FALSE(precision.tenMeters());
+  }
+  char text[24];
+  ui::formatTrip(text, sizeof(text), -2349999, true);
+  TEST_ASSERT_EQUAL_STRING("-2.340", text);
+  ui::formatTrip(text, sizeof(text), 2349000, true);
+  TEST_ASSERT_EQUAL_STRING("2.340", text);
+  ui::formatTrip(text, sizeof(text), 2350000, true);
+  TEST_ASSERT_EQUAL_STRING("2.350", text);
+  ui::formatTrip(text, sizeof(text), -9999, true);
+  TEST_ASSERT_EQUAL_STRING("0.000", text);
+  for (bool tenMeters : {false, true}) {
+    ui::formatTrip(text, sizeof(text), 10000000, tenMeters);
+    TEST_ASSERT_EQUAL_STRING("10.00", text);
+    ui::formatTrip(text, sizeof(text), -12349000, tenMeters);
+    TEST_ASSERT_EQUAL_STRING("-12.34", text);
+  }
+}
+
+void testDiagnosticPulsesAtMultipleRatesAndTimerWrap() {
+  constexpr uint32_t minimum = input::minimumPulseIntervalUs(212, 200);
+  TEST_ASSERT_EQUAL_UINT32(3816, minimum);
+  for (uint32_t interval : {20000U, 10600U, 6000U, 3816U}) {
+    Fixture fixture(212);
+    auto& app = fixture.application;
+    app.setInitialRouteOrder(makeOrder(domain::CompetitionType::NON_EMIT), true);
+    acceptStartupTime(fixture, 0, 0);
+    openMainAt(fixture, 6);
+    for (int i = 0; i < 3; ++i) press(app, core::ButtonId::Right);
+    TEST_ASSERT_TRUE(app.screen() == core::Screen::PulseDiagnostics);
+    input::PulseDiagnostics counters;
+    uint32_t last = 0;
+    uint32_t now = UINT32_MAX - 2 * interval;
+    for (unsigned i = 0; i < 10000; ++i, now += interval) {
+      const bool accepted = input::acceptsPulseInterval(now, last, minimum, i != 0);
+      counters.observe(now, accepted, i != 0, last);
+      if (accepted) {
+        pulse(app, 1, last, now, now);
+        counters.delivered(1);
+        last = now;
+      }
+      if (i == 42) {
+        const auto bounce = now + minimum - 1;
+        const bool extra = input::acceptsPulseInterval(bounce, last, minimum, true);
+        counters.observe(bounce, extra, true, last);
+        TEST_ASSERT_FALSE(extra);
+      }
+      if (i == 5000) {
+        press(app, core::ButtonId::Right);
+        TEST_ASSERT_TRUE(app.takePulseDiagnosticsDumpRequest());
+        counters.freeze();
+      }
+      if (i % 50 == 0) {
+        app.tick(now);
+        app.setPulseDiagnostics(counters.snapshot(minimum), 0, 40, true);
+        TEST_ASSERT_EQUAL_UINT32(i + 1, app.displayModel().pulseDiagnostics.accepted);
+      }
+    }
+    const auto stats = counters.snapshot(minimum);
+    TEST_ASSERT_EQUAL_UINT32(10001, stats.observed);
+    TEST_ASSERT_EQUAL_UINT32(1, stats.rejected);
+    TEST_ASSERT_EQUAL_UINT32(10000, stats.accepted);
+    TEST_ASSERT_EQUAL_UINT32(stats.accepted, stats.delivered);
+    TEST_ASSERT_EQUAL_UINT32(interval, stats.minimumAcceptedUs);
+    TEST_ASSERT_EQUAL_UINT32(interval, stats.maximumAcceptedUs);
+    TEST_ASSERT_TRUE(stats.historyOverwrites > 0);
+    TEST_ASSERT_TRUE(stats.historyNotRecorded > 0);
+    press(app, core::ButtonId::Down);
+    TEST_ASSERT_TRUE(app.takePulseDiagnosticsResetRequest());
+    counters.reset();
+    TEST_ASSERT_EQUAL_UINT32(0, counters.snapshot(minimum).observed);
+    TEST_ASSERT_EQUAL_INT64(2120000, app.trip1DistanceMillimeters());
+    TEST_ASSERT_EQUAL_INT64(2120000, app.trip2DistanceMillimeters());
+    TEST_ASSERT_EQUAL_INT64(2120000, app.competition().stageDistanceMillimeters());
+    TEST_ASSERT_EQUAL_UINT32(212, app.millimetersPerPulse());
+  }
+}
+
+void testPulseHistoryIncludesEdgesBeforeLongInterval() {
+  input::PulseDiagnostics counters;
+  counters.observe(10000, true, false, 0);
+  counters.observe(20600, true, true, 10000);
+  counters.observe(21600, false, true, 20600);
+  counters.observe(41800, true, true, 20600);
+  counters.observe(52400, true, true, 41800);
+  const auto stats = counters.snapshot(3816);
+  TEST_ASSERT_TRUE(stats.frozen && stats.automaticTrigger);
+  TEST_ASSERT_EQUAL_UINT8(4, stats.historySize);
+  TEST_ASSERT_FALSE(counters.trace(2).accepted);
+  TEST_ASSERT_EQUAL_UINT32(20200, counters.trace(3).observedIntervalUs);
+  TEST_ASSERT_EQUAL_UINT32(21200, counters.trace(3).sinceAcceptedUs);
+  TEST_ASSERT_EQUAL_UINT32(1, stats.historyNotRecorded);
+  counters.delivered(UINT32_MAX);
+  counters.delivered(1);
+  TEST_ASSERT_TRUE(counters.snapshot(3816).counterOverflow);
+}
+
 void testTripPrecisionFormattingAndPulseDiagnosticsRegressions() {
   domain::TripPrecision precision;
   precision.update(32.0F, 0);
@@ -1714,6 +1933,8 @@ int main(int, char**) {
   RUN_TEST(testClockAndPulsesContinueInMenuAndDiagnostics);
   RUN_TEST(testPulsesContinueInOrderPromptAndEditor);
   RUN_TEST(testDiagnosticsContainsStatesAndDoesNotMutateDomain);
+  RUN_TEST(testProfileMigrationValidationAndRoundTrip);
+  RUN_TEST(testTireProfileBrowseCancelFailedSaveAndFuturePulses);
   RUN_TEST(testCalibrationValidationStepAndFallback);
   RUN_TEST(testCalibrationMenuCancelUnchangedAndChangedSave);
   RUN_TEST(testCalibrationLongRepeatUsesTenUnitStep);
@@ -1742,6 +1963,10 @@ int main(int, char**) {
   RUN_TEST(testMenuFontSizeAndTripSelectionsArePersistentSettings);
   RUN_TEST(testConfiguredInternalAndBothExternalInputsResetSelectedTrips);
   RUN_TEST(testMainMenuShutdownIsFirstFromUpAndPowerButtonIsSessionOnly);
+  RUN_TEST(testAllButtonsWakeAndDistanceContinuesWithDisplayOff);
+  RUN_TEST(testTripPrecisionResetsInterruptedDelayAndFormatsBothSigns);
+  RUN_TEST(testDiagnosticPulsesAtMultipleRatesAndTimerWrap);
+  RUN_TEST(testPulseHistoryIncludesEdgesBeforeLongInterval);
   RUN_TEST(testTripPrecisionFormattingAndPulseDiagnosticsRegressions);
   RUN_TEST(testCombinedNextChoiceWrapsInRequiredOrder);
   return UNITY_END();

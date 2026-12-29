@@ -4,6 +4,7 @@
 
 #include "Clock.h"
 #include "input/PulseDiagnostics.h"
+#include "domain/CalibrationSetting.h"
 #include "domain/DisplaySetting.h"
 #include "domain/CompetitionEngine.h"
 #include "domain/CompetitionRecords.h"
@@ -45,11 +46,16 @@ struct TimeEntryDisplayModel {
 };
 
 struct CalibrationDisplayModel {
+  domain::calibration::Tire active;
+  uint32_t activeMillimetersPerPulse;
+  domain::calibration::Tire selected;
+  bool editing;
   uint32_t editedMillimetersPerPulse;
   bool saveFailed;
 };
 
 struct MittisDisplayModel {
+  domain::calibration::Tire active;
   uint32_t oldMillimetersPerPulse;
   uint32_t proposedMillimetersPerPulse;
   int64_t measuredDistanceMillimeters;
@@ -137,6 +143,7 @@ struct CompetitionDisplayModel {
   bool deltaFrozen;
   domain::SegmentDefinition currentSegment;
   bool hasCurrentSegment;
+  bool roadBreakActive;
   domain::SegmentDefinition nextSegment;
   bool hasNextSegment;
   bool undoPromptVisible;

@@ -15,7 +15,7 @@ inline void formatTrip(char* text, size_t size, int64_t distanceMm,
   uint64_t meters = magnitude / 1000ULL;
   if (meters < 10000ULL) {
     if (tenMeterPrecision) meters = meters / 10ULL * 10ULL;
-    std::snprintf(text, size, "%s%llu.%03llu", negative ? "-" : "",
+    std::snprintf(text, size, "%s%llu.%03llu", negative && meters ? "-" : "",
                   static_cast<unsigned long long>(meters / 1000ULL),
                   static_cast<unsigned long long>(meters % 1000ULL));
   } else {

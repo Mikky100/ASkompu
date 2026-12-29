@@ -2,13 +2,14 @@
 
 #include <cstdint>
 
+#include "domain/CalibrationSetting.h"
 #include "domain/DisplaySetting.h"
 #include "domain/CompetitionRecords.h"
 
 namespace settings {
 
 struct CalibrationLoadResult {
-  uint32_t millimetersPerPulse;
+  domain::calibration::Profiles profiles;
   bool usedDefault;
 };
 
@@ -35,7 +36,7 @@ struct DisplaySettingsLoadResult {
 class SettingsRepository {
  public:
   CalibrationLoadResult loadCalibration() const;
-  bool saveCalibration(uint32_t millimetersPerPulse) const;
+  bool saveCalibration(const domain::calibration::Profiles& profiles) const;
   TextColorLoadResult loadTextColor() const;
   bool saveTextColor(domain::TextColor color) const;
   CompetitionSettingsLoadResult loadCompetitionSettings() const;

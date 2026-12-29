@@ -5,9 +5,7 @@
 namespace domain {
 namespace {
 
-uint64_t magnitudeOfNegative(int64_t value) {
-  return static_cast<uint64_t>(-(value + 1)) + 1ULL;
-}
+constexpr int64_t FREE_SECONDS = 10;
 
 uint64_t saturatingMultiply(uint64_t value, uint64_t factor) {
   if (factor != 0 && value > std::numeric_limits<uint64_t>::max() / factor)
@@ -42,10 +40,10 @@ StageResult scoreStage(uint16_t stageIndex, PointType endPointType,
   result.endPointType = endPointType;
   result.endClockTime = endClockTime;
   result.finalDeltaSeconds = finalDeltaMs / 1000;
-  if (result.finalDeltaSeconds < 0)
-    result.lateSeconds = magnitudeOfNegative(result.finalDeltaSeconds);
-  else
-    result.earlySeconds = static_cast<uint64_t>(result.finalDeltaSeconds);
+  if (result.finalDeltaSeconds < -FREE_SECONDS)
+    result.lateSeconds = -result.finalDeltaSeconds - FREE_SECONDS;
+  else if (result.finalDeltaSeconds > FREE_SECONDS)
+    result.earlySeconds = result.finalDeltaSeconds - FREE_SECONDS;
   result.points = saturatingPointsAdd(
       saturatingMultiply(result.lateSeconds, lateFactor),
       saturatingMultiply(result.earlySeconds, earlyFactor));

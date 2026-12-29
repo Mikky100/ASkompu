@@ -13,17 +13,24 @@ void PulseInput::begin() {
                      interruptMode_);
 }
 
-void PulseInput::setMinimumPulseIntervalUs(uint32_t minimumIntervalUs) {
+PulseSnapshot PulseInput::drainLocked() {
+  const PulseSnapshot snapshot = {
+      pendingPulses_, totalPulses_, previousPulseAtUs_, lastPulseAtUs_};
+  pendingPulses_ = 0;
+  return snapshot;
+}
+
+PulseSnapshot PulseInput::changeMinimumInterval(uint32_t minimumIntervalUs) {
   portENTER_CRITICAL(&mux_);
+  const auto snapshot = drainLocked();
   minimumPulseIntervalUs_ = minimumIntervalUs;
   portEXIT_CRITICAL(&mux_);
+  return snapshot;
 }
 
 PulseSnapshot PulseInput::consumeSnapshot(bool resetDiagnostics) {
   portENTER_CRITICAL(&mux_);
-  const PulseSnapshot snapshot = {
-      pendingPulses_, totalPulses_, previousPulseAtUs_, lastPulseAtUs_};
-  pendingPulses_ = 0;
+  const auto snapshot = drainLocked();
   if (resetDiagnostics) diagnostics_.reset();
   portEXIT_CRITICAL(&mux_);
   return snapshot;

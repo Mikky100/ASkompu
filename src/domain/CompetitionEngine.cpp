@@ -1,5 +1,7 @@
 #include "CompetitionEngine.h"
 
+#include "CalibrationSetting.h"
+
 #include <limits>
 
 namespace domain {
@@ -122,15 +124,34 @@ bool CompetitionEngine::activate(const RouteOrder& order,
 
 void CompetitionEngine::clear() { *this = CompetitionEngine{}; }
 
+bool CompetitionEngine::hasTimedEmitDeparture() const {
+  return stageIndex_ > 0 && (pendingJatType_ == JatType::EMIT_MLA ||
+                             pendingJatType_ == JatType::EMIT_ULA);
+}
+
+void CompetitionEngine::prepareRoadBreak() {
+  // Retain the actual return point's index and JAT metadata. The route and
+  // original definitions in the audit record remain untouched.
+  roadBreakSegment_ = order_.segments[activeOverride_.endPointIndex - 1];
+  roadBreakSegment_.startPointIndex = activeOverride_.startSegmentIndex;
+  roadBreakSegment_.segmentType = SegmentType::TIME;
+  roadBreakSegment_.value = activeOverride_.replacementDurationSeconds;
+  roadBreakSegment_.hasMittisDuration = false;
+  roadBreakSegment_.mittisDurationSeconds = 0;
+  firstSegmentArmed_ = true;
+}
+
 const SegmentDefinition* CompetitionEngine::currentSegment() const {
+  if (roadBreakActive()) return &roadBreakSegment_;
   return active_ && currentSegmentIndex_ < order_.segments.size()
              ? &order_.segments[currentSegmentIndex_]
              : nullptr;
 }
 
 const SegmentDefinition* CompetitionEngine::nextSegment() const {
-  return active_ && currentSegmentIndex_ + 1 < order_.segments.size()
-             ? &order_.segments[currentSegmentIndex_ + 1]
+  const auto* segment = currentSegment();
+  return segment && segment->endPointIndex < order_.segments.size()
+             ? &order_.segments[segment->endPointIndex]
              : nullptr;
 }
 
@@ -166,6 +187,10 @@ void CompetitionEngine::updateCalculation(uint64_t monotonicMs) {
       state_ = CompetitionState::RUNNING;
     }
   }
+  // The accepted ULA/MLA departure arms the interval even without a pulse.
+  // This also normalizes the armed flag in checkpoints from older versions.
+  if (hasTimedEmitDeparture())
+    firstSegmentArmed_ = state_ == CompetitionState::RUNNING;
   idealTimeMs_ = saturatingAddInt64(idealBeforeSegmentMs_,
                                     activeSegmentIdealMs());
   deltaMs_ = saturatingAddInt64(idealTimeMs_, -realTimeMs_);
@@ -182,7 +207,7 @@ void CompetitionEngine::tick(uint64_t monotonicMs) {
 
 void CompetitionEngine::addDistanceMillimeters(int64_t deltaMillimeters) {
   if (!active_ || state_ == CompetitionState::FINISHED) return;
-  if (deltaMillimeters != 0 && !firstSegmentArmed_ &&
+  if (deltaMillimeters != 0 && !firstSegmentArmed_ && !hasTimedEmitDeparture() &&
       (state_ == CompetitionState::WAIT_START ||
        state_ == CompetitionState::RUNNING ||
        state_ == CompetitionState::EDIT_START_TIME)) {
@@ -223,6 +248,10 @@ PointResult CompetitionEngine::pointReleased(uint64_t monotonicMs,
 PointResult CompetitionEngine::pointReleased(
     uint64_t monotonicMs, uint32_t millimetersPerPulse,
     EventClockTime clockTime, const CompetitionSettings& settings) {
+  if (state_ == CompetitionState::WAIT_START && hasTimedEmitDeparture()) {
+    updateCalculation(monotonicMs);
+    if (state_ == CompetitionState::WAIT_START) return PointResult::IGNORED;
+  }
   if ((state_ == CompetitionState::WAIT_START ||
        state_ == CompetitionState::RUNNING) && !firstSegmentArmed_) {
     firstSegmentArmed_ = true;
@@ -247,7 +276,8 @@ PointResult CompetitionEngine::pointReleased(
           static_cast<uint64_t>(millimetersPerPulse) * segment->value * 1000ULL;
       const uint64_t proposed =
           numerator / static_cast<uint64_t>(segmentDistanceMm_);
-      if (proposed > 0 && proposed <= std::numeric_limits<uint32_t>::max()) {
+      if (proposed <= std::numeric_limits<uint32_t>::max() &&
+          calibration::isValid(static_cast<uint32_t>(proposed))) {
         mittisProposal_.valid = true;
         mittisProposal_.proposedMillimetersPerPulse =
             static_cast<uint32_t>(proposed);
@@ -262,6 +292,10 @@ PointResult CompetitionEngine::pointReleased(
 PointResult CompetitionEngine::completeCurrentPoint(uint64_t monotonicMs) {
   const SegmentDefinition* segment = currentSegment();
   if (!segment) return PointResult::IGNORED;
+  if (segment->pointTypeAtEnd != PointType::NORMAL) {
+    currentSegmentIndex_ = segment->segmentIndex;
+    hasActiveOverride_ = false;
+  }
   if (segment->pointTypeAtEnd == PointType::JAT) {
     return finishJat(monotonicMs, *segment);
   }
@@ -276,11 +310,11 @@ PointResult CompetitionEngine::completeCurrentPoint(uint64_t monotonicMs) {
     undo_.valid = false;
     return PointResult::FINISHED;
   }
-  if (currentSegmentIndex_ + 1 >= order_.segments.size())
+  if (segment->endPointIndex >= order_.segments.size())
     return PointResult::IGNORED;
   if (hasActiveOverride_ &&
       currentSegmentIndex_ >= activeOverride_.startSegmentIndex &&
-      currentSegmentIndex_ + 1 < activeOverride_.endPointIndex) {
+      segment->endPointIndex < activeOverride_.endPointIndex) {
     ++currentSegmentIndex_;
     idealBeforeSegmentMs_ = overrideIdealBeforeMs_;
     segmentDistanceMm_ = distanceWhileMittisPendingMm_;
@@ -290,12 +324,13 @@ PointResult CompetitionEngine::completeCurrentPoint(uint64_t monotonicMs) {
     return PointResult::ADVANCED;
   }
   undo_.segmentIndex = currentSegmentIndex_;
+  undo_.restoreRoadBreak = roadBreakActive();
   undo_.segmentDistanceMillimeters = segmentDistanceMm_;
   undo_.idealBeforeSegmentMs = idealBeforeSegmentMs_;
   undo_.deadlineMonotonicMs = monotonicMs + POINT_UNDO_WINDOW_MS;
   undo_.valid = true;
   idealBeforeSegmentMs_ = idealTimeMs_;
-  ++currentSegmentIndex_;
+  currentSegmentIndex_ = segment->endPointIndex;
   if (hasActiveOverride_ &&
       currentSegmentIndex_ == activeOverride_.startSegmentIndex)
     overrideIdealBeforeMs_ = idealBeforeSegmentMs_;
@@ -462,6 +497,9 @@ bool CompetitionEngine::applyOverride(const SegmentOverride& requested,
     accepted.originalDefinitions.push_back(order_.segments[index]);
   activeOverride_ = accepted;
   hasActiveOverride_ = true;
+  // A new override replaces the one retained for immediate point undo.
+  undo_.valid = false;
+  if (roadBreakActive()) prepareRoadBreak();
   if (currentSegmentIndex_ == activeOverride_.startSegmentIndex)
     overrideIdealBeforeMs_ = idealBeforeSegmentMs_;
   updateCalculation(lastMonotonicMs_);
@@ -479,7 +517,11 @@ bool CompetitionEngine::undoPoint(uint64_t monotonicMs) {
   if (state_ != CompetitionState::RUNNING || !hasUndoPrompt(monotonicMs))
     return false;
   currentSegmentIndex_ = undo_.segmentIndex;
-  segmentDistanceMm_ = undo_.segmentDistanceMillimeters;
+  // The next segment has accumulated exactly the signed travel since the
+  // release. Stage distance and user-resettable trips are already current.
+  segmentDistanceMm_ = saturatingAddInt64(undo_.segmentDistanceMillimeters,
+                                           segmentDistanceMm_);
+  if (undo_.restoreRoadBreak) hasActiveOverride_ = true;
   idealBeforeSegmentMs_ = undo_.idealBeforeSegmentMs;
   undo_.valid = false;
   updateCalculation(monotonicMs);
@@ -550,6 +592,7 @@ bool CompetitionEngine::restoreProgress(
   pendingJatOffsetMinutes_ = snapshot.pendingJatOffsetMinutes;
   stageDistanceEnabled_ = snapshot.stageDistanceEnabled;
   firstSegmentArmed_ = snapshot.firstSegmentArmed;
+  undo_ = PointUndoSnapshot{};
   hasActiveOverride_ = snapshot.hasActiveOverride;
   if (hasActiveOverride_) {
     if ((snapshot.activeOverrideType != OverrideType::ADDITIONAL_ORDER &&
@@ -557,6 +600,8 @@ bool CompetitionEngine::restoreProgress(
         snapshot.overrideStartSegmentIndex >= order.segments.size() ||
         snapshot.overrideEndPointIndex <= snapshot.overrideStartSegmentIndex ||
         snapshot.overrideEndPointIndex > order.segments.size() ||
+        snapshot.overrideEndPointIndex >
+            nextJatOrFinishPointIndex(snapshot.overrideStartSegmentIndex) ||
         snapshot.overrideDurationSeconds == 0 ||
         snapshot.overrideDurationSeconds > 3599 ||
         (snapshot.activeOverrideType == OverrideType::ROAD_BREAK &&
@@ -564,6 +609,14 @@ bool CompetitionEngine::restoreProgress(
          snapshot.overrideDurationSeconds != 1260 &&
          snapshot.overrideDurationSeconds != 1860))
       return false;
+    if (snapshot.activeOverrideType == OverrideType::ROAD_BREAK &&
+        currentSegmentIndex_ < snapshot.overrideStartSegmentIndex)
+      return false;
+    // Version 0.1.2 could retain a completed override across a JAT. Keep
+    // the next stage's progress, but never reactivate that expired range.
+    hasActiveOverride_ = currentSegmentIndex_ < snapshot.overrideEndPointIndex;
+  }
+  if (hasActiveOverride_) {
     activeOverride_ = SegmentOverride{};
     activeOverride_.overrideType = snapshot.activeOverrideType;
     activeOverride_.startSegmentIndex = snapshot.overrideStartSegmentIndex;
@@ -574,6 +627,7 @@ bool CompetitionEngine::restoreProgress(
          index < activeOverride_.endPointIndex; ++index)
       activeOverride_.originalDefinitions.push_back(order.segments[index]);
     overrideIdealBeforeMs_ = snapshot.overrideIdealBeforeMs;
+    if (roadBreakActive()) prepareRoadBreak();
   }
   lastMonotonicMs_ = monotonicMs;
   const int64_t acceptedMs =

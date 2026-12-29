@@ -185,16 +185,14 @@ ApplicationCore::ApplicationCore(Clock& clock, uint32_t millimetersPerPulse,
           domain::calibration::validatedOrDefault(millimetersPerPulse),
           zeroSpeedTimeoutUs),
       zeroSpeedTimeoutUs_(zeroSpeedTimeoutUs),
-      millimetersPerPulse_(
-          domain::calibration::validatedOrDefault(millimetersPerPulse)),
-      editedMillimetersPerPulse_(millimetersPerPulse_) {}
+      calibration_(millimetersPerPulse),
+      calibrationDraft_(calibration_) {}
 
-void ApplicationCore::setInitialMillimetersPerPulse(
-    uint32_t millimetersPerPulse) {
-  millimetersPerPulse_ =
-      domain::calibration::validatedOrDefault(millimetersPerPulse);
-  editedMillimetersPerPulse_ = millimetersPerPulse_;
-  speedCalculator_.setMillimetersPerPulse(millimetersPerPulse_);
+void ApplicationCore::setInitialCalibration(
+    const domain::calibration::Profiles& profiles) {
+  calibration_ = profiles.valid() ? profiles : domain::calibration::Profiles{};
+  calibrationDraft_ = calibration_;
+  speedCalculator_.setMillimetersPerPulse(millimetersPerPulse());
 }
 
 void ApplicationCore::handleButton(const ButtonEvent& event) {
@@ -236,6 +234,9 @@ void ApplicationCore::handleButton(const ButtonEvent& event) {
     }
     return;
   }
+  // The pending draft must still match the exact record handed to NVS.
+  if ((screen_ == Screen::CalibrationEdit || screen_ == Screen::MittisProposal) &&
+      (calibrationSavePending_ || calibrationSaveInFlight_)) return;
   if (timeAdjustmentEditing_) {
     handleTimeAdjustment(event);
     return;
@@ -253,10 +254,12 @@ void ApplicationCore::handleButton(const ButtonEvent& event) {
   if (event.buttonId == ButtonId::Point &&
       event.eventType == ButtonEventType::Release &&
       screen_ == Screen::BasicView) {
-    const uint16_t endedSegment = competition_.currentSegmentIndex();
+    const auto* segment = competition_.currentSegment();
+    if (!segment) return;
+    const uint16_t endedSegment = segment->segmentIndex;
     const domain::PointResult result =
         competition_.pointReleased(clock_.elapsedSinceSetMilliseconds(),
-                                   millimetersPerPulse_, eventClock(clock_.now()),
+                                   millimetersPerPulse(), eventClock(clock_.now()),
                                    competitionSettings_);
     if (result != domain::PointResult::IGNORED)
       setManualSubtractActive(false);
@@ -264,75 +267,18 @@ void ApplicationCore::handleButton(const ButtonEvent& event) {
       competitionProgressSavePending_ = true;
       return;
     }
-    if (result == domain::PointResult::FINISHED) {
-      domain::EventRecord record = makeEvent(domain::DomainEventType::FINISH);
-      record.segmentIndex = endedSegment;
-      const std::vector<domain::StageResult>& results =
-          competition_.stageResults();
-      if (!results.empty()) {
-        record.stageIndex = results.back().stageIndex;
-        record.payload.hasStageResult = true;
-        record.payload.stageResult = results.back();
-        record.payload.finalDeltaMs = competition_.finalDeltaMs();
-      }
-      appendEvent(record);
-      routeOrderCompletionPending_ = true;
-      competitionProgressClearPending_ = true;
-    } else if (result == domain::PointResult::MITTIS_PROPOSAL) {
+    if (result == domain::PointResult::MITTIS_PROPOSAL) {
       domain::EventRecord record =
           makeEvent(domain::DomainEventType::MITTIS_PROPOSED);
       record.segmentIndex = endedSegment;
-      record.payload.oldCalibration = millimetersPerPulse_;
+      record.payload.oldCalibration = millimetersPerPulse();
       record.payload.proposedCalibration =
           competition_.mittisProposal().proposedMillimetersPerPulse;
       appendEvent(record);
       calibrationSaveFailed_ = false;
       screen_ = Screen::MittisProposal;
-    } else if (result == domain::PointResult::ADVANCED) {
-      domain::EventRecord record =
-          makeEvent(domain::DomainEventType::NORMAL_POINT);
-      record.segmentIndex = endedSegment;
-      lastPointEventId_ = appendEvent(record);
-      updateMittisTripStart();
-      competitionProgressSavePending_ = true;
-    } else if (result == domain::PointResult::JAT_COMPLETED) {
-      domain::EventRecord record = makeEvent(domain::DomainEventType::JAT);
-      record.segmentIndex = endedSegment;
-      record.payload.arrivalClockTime = competition_.arrivalClockTime();
-      record.payload.finalDeltaMs = competition_.finalDeltaMs();
-      record.payload.hasJatType = true;
-      record.payload.jatType = competition_.pendingJatType();
-      const std::vector<domain::StageResult>& results =
-          competition_.stageResults();
-      if (!results.empty()) {
-        record.stageIndex = results.back().stageIndex;
-        record.payload.hasStageResult = true;
-        record.payload.stageResult = results.back();
-      }
-      appendEvent(record);
-      if (competition_.pendingJatType() ==
-          domain::JatType::EMIT_JAT_OFFSET) {
-        domain::EventRecord accepted =
-            makeEvent(domain::DomainEventType::START_TIME_ACCEPTED);
-        accepted.payload.acceptedStartClockTime =
-            competition_.proposedStartClockTime();
-        appendEvent(accepted);
-      }
-      competitionProgressSavePending_ = true;
-      resetTrip1();
-      if (competition_.pendingJatType() ==
-          domain::JatType::EMIT_JAT_OFFSET) {
-        jatResultScreenUntilMs_ = clock_.elapsedSinceSetMilliseconds() +
-            static_cast<uint64_t>(competitionSettings_.jatResultSeconds) *
-                1000ULL;
-        screen_ = competitionSettings_.jatResultSeconds == 0
-                      ? Screen::BasicView
-                      : Screen::JatResult;
-      } else if (competition_.state() ==
-                 domain::CompetitionState::EDIT_START_TIME)
-        beginJatStartTimeEdit();
-      else
-        screen_ = Screen::JatResult;
+    } else if (result != domain::PointResult::IGNORED) {
+      completePoint(result, endedSegment);
     }
     return;
   }
@@ -694,25 +640,31 @@ void ApplicationCore::handleMittisProposal(const ButtonEvent& event) {
     const uint16_t endedSegment = competition_.currentSegmentIndex();
     const domain::PointResult result = competition_.resolveMittisProposal();
     calibrationSaveFailed_ = false;
-    completeMittisPoint(result, endedSegment);
+    completePoint(result, endedSegment);
   } else if (event.buttonId == ButtonId::Right &&
              competition_.mittisProposal().valid &&
              !calibrationSaveInFlight_) {
-    editedMillimetersPerPulse_ =
-        competition_.mittisProposal().proposedMillimetersPerPulse;
+    calibrationDraft_ = calibration_;
+    calibrationDraft_.setCurrent(
+        competition_.mittisProposal().proposedMillimetersPerPulse);
+    if (calibrationDraft_.current() == millimetersPerPulse()) {
+      acceptMittisCalibration();
+      return;
+    }
     mittisCalibrationSave_ = true;
     calibrationSavePending_ = true;
     calibrationSaveFailed_ = false;
   }
 }
 
-void ApplicationCore::completeMittisPoint(domain::PointResult result,
-                                          uint16_t endedSegment) {
+void ApplicationCore::completePoint(domain::PointResult result,
+                                    uint16_t endedSegment) {
   if (result == domain::PointResult::ADVANCED) {
     domain::EventRecord point =
         makeEvent(domain::DomainEventType::NORMAL_POINT);
     point.segmentIndex = endedSegment;
     lastPointEventId_ = appendEvent(point);
+    updateMittisTripStart();
     competitionProgressSavePending_ = true;
     screen_ = Screen::BasicView;
     return;
@@ -723,11 +675,13 @@ void ApplicationCore::completeMittisPoint(domain::PointResult result,
     domain::EventRecord record = makeEvent(
         finish ? domain::DomainEventType::FINISH : domain::DomainEventType::JAT);
     record.segmentIndex = endedSegment;
-    record.payload.finalDeltaMs = competition_.finalDeltaMs();
+    record.deltaMs = competition_.finalDeltaMs();
+    record.payload.finalDeltaMs = record.deltaMs;
     const std::vector<domain::StageResult>& results =
         competition_.stageResults();
     if (!results.empty()) {
       record.stageIndex = results.back().stageIndex;
+      record.clockTime = results.back().endClockTime;
       record.payload.hasStageResult = true;
       record.payload.stageResult = results.back();
     }
@@ -761,7 +715,7 @@ void ApplicationCore::completeMittisPoint(domain::PointResult result,
                       ? Screen::BasicView
                       : Screen::JatResult;
       } else if (competition_.state() ==
-          domain::CompetitionState::EDIT_START_TIME)
+                 domain::CompetitionState::EDIT_START_TIME)
         beginJatStartTimeEdit();
       else
         screen_ = Screen::JatResult;
@@ -1109,31 +1063,31 @@ void ApplicationCore::handleMenu(const ButtonEvent& event) {
 }
 
 void ApplicationCore::handleCalibration(const ButtonEvent& event) {
-  const bool step = event.eventType == ButtonEventType::Press ||
-                    event.eventType == ButtonEventType::LongRepeat;
-  if (step && event.buttonId == ButtonId::Up) {
-    const uint8_t increments =
-        event.eventType == ButtonEventType::LongRepeat ? 10 : 1;
-    for (uint8_t index = 0; index < increments; ++index)
-      editedMillimetersPerPulse_ =
-          domain::calibration::increment(editedMillimetersPerPulse_);
+  using namespace domain::calibration;
+  const bool press = event.eventType == ButtonEventType::Press;
+  const bool up = event.buttonId == ButtonId::Up;
+  if ((up || event.buttonId == ButtonId::Down) &&
+      (press || event.eventType == ButtonEventType::LongRepeat)) {
+    if (editingFactor_) {
+      uint32_t value = calibrationDraft_.current();
+      for (int step = 0; step < (press ? 1 : 10); ++step)
+        value = up ? increment(value) : decrement(value);
+      calibrationDraft_.setCurrent(value);
+    } else if (press) {
+      const auto index = static_cast<uint8_t>(calibrationDraft_.active);
+      calibrationDraft_.active = static_cast<Tire>(
+          (index + (up ? TIRE_COUNT - 1 : 1)) % TIRE_COUNT);
+    }
     calibrationSaveFailed_ = false;
-  } else if (step && event.buttonId == ButtonId::Down) {
-    const uint8_t decrements =
-        event.eventType == ButtonEventType::LongRepeat ? 10 : 1;
-    for (uint8_t index = 0; index < decrements; ++index)
-      editedMillimetersPerPulse_ =
-          domain::calibration::decrement(editedMillimetersPerPulse_);
-    calibrationSaveFailed_ = false;
-  } else if (event.eventType == ButtonEventType::Press &&
-             event.buttonId == ButtonId::Left) {
-    calibrationSavePending_ = false;
+  } else if (press && event.buttonId == ButtonId::Left) {
+    calibrationDraft_ = calibration_;
     calibrationSaveFailed_ = false;
     openMainMenu(2);
-  } else if (event.eventType == ButtonEventType::Press &&
-             event.buttonId == ButtonId::Right &&
-             !calibrationSaveInFlight_) {
-    if (editedMillimetersPerPulse_ == millimetersPerPulse_) {
+  } else if (press && event.buttonId == ButtonId::Right) {
+    if (!editingFactor_ && calibrationDraft_.active == calibration_.active) {
+      editingFactor_ = true;
+    } else if (editingFactor_ &&
+               calibrationDraft_.current() == millimetersPerPulse()) {
       openMainMenu(2);
     } else {
       calibrationSavePending_ = true;
@@ -1248,7 +1202,8 @@ void ApplicationCore::activateMenuItem() {
       return;
     }
     if (menuSelectedIndex_ == 2) {
-      editedMillimetersPerPulse_ = millimetersPerPulse_;
+      calibrationDraft_ = calibration_;
+      editingFactor_ = false;
       calibrationSaveFailed_ = false;
       calibrationSavePending_ = false;
       screen_ = Screen::CalibrationEdit;
@@ -1359,7 +1314,7 @@ void ApplicationCore::updateMittisTripStart() {
 void ApplicationCore::handleDistancePulses(const DistancePulseEvent& event) {
   const uint64_t unsignedDistance =
       domain::motion::distanceMillimetersForPulses(event.pulseCount,
-                                                   millimetersPerPulse_);
+                                                   millimetersPerPulse());
   const int64_t magnitude =
       unsignedDistance > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
           ? std::numeric_limits<int64_t>::max()
@@ -1468,7 +1423,7 @@ DisplayModel ApplicationCore::displayModel() const {
   model.screen = screen_;
   model.pulseDiagnostics = pulseDiagnostics_;
   model.pulseDiagnosticAgeUs = pulseDiagnosticAgeUs_;
-  model.pulseDiagnosticCalibration = millimetersPerPulse_;
+  model.pulseDiagnosticCalibration = millimetersPerPulse();
   model.pulseDiagnosticPin = pulseDiagnosticPin_;
   model.pulseDiagnosticFalling = pulseDiagnosticFalling_;
   model.displayOn = displayOn_;
@@ -1494,9 +1449,11 @@ DisplayModel ApplicationCore::displayModel() const {
   model.trip2 = {trip2DistanceMm_, true};
   model.timeEntry = {editedHour_, editedMinute_, activeTimeField_,
                      startupTimeEdit_};
-  model.calibration = {editedMillimetersPerPulse_, calibrationSaveFailed_};
+  model.calibration = {calibration_.active, millimetersPerPulse(),
+                       calibrationDraft_.active, editingFactor_,
+                       calibrationDraft_.current(), calibrationSaveFailed_};
   const domain::MittisProposal& mittis = competition_.mittisProposal();
-  model.mittis = {mittis.oldMillimetersPerPulse,
+  model.mittis = {calibration_.active, mittis.oldMillimetersPerPulse,
                   mittis.proposedMillimetersPerPulse,
                   mittis.measuredDistanceMillimeters,
                   mittis.referenceDistanceMeters,
@@ -1564,6 +1521,7 @@ DisplayModel ApplicationCore::displayModel() const {
   model.competition.state =
       finishResultDismissed_ ? domain::CompetitionState::IDLE
                              : competition_.state();
+  model.competition.roadBreakActive = competition_.roadBreakActive();
   model.competition.deltaSeconds = competition_.deltaSeconds();
   model.competition.deltaFrozen = competition_.deltaFrozen();
   model.competition.undoPromptVisible = competition_.hasUndoPrompt(
@@ -1677,7 +1635,7 @@ DisplayModel ApplicationCore::displayModel() const {
     model.diagnostics.trip2PulseCount = trip2PulseCount_;
     model.diagnostics.trip1DistanceMillimeters = trip1DistanceMm_;
     model.diagnostics.trip2DistanceMillimeters = trip2DistanceMm_;
-    model.diagnostics.millimetersPerPulse = millimetersPerPulse_;
+    model.diagnostics.millimetersPerPulse = millimetersPerPulse();
     model.diagnostics.speedKmh = speedCalculator_.speedKmh();
     model.diagnostics.lastPulseAgeMilliseconds =
         totalPulseCount_ == 0
@@ -1700,50 +1658,39 @@ DisplayModel ApplicationCore::displayModel() const {
 }
 
 bool ApplicationCore::takeCalibrationSaveRequest(
-    uint32_t& millimetersPerPulse) {
-  if (!calibrationSavePending_) {
-    return false;
-  }
+    domain::calibration::Profiles& profiles) {
+  if (!calibrationSavePending_) return false;
   calibrationSavePending_ = false;
   calibrationSaveInFlight_ = true;
-  millimetersPerPulse = editedMillimetersPerPulse_;
+  profiles = calibrationDraft_;
   return true;
 }
 
 void ApplicationCore::completeCalibrationSave(bool succeeded) {
-  if (!calibrationSaveInFlight_) {
-    return;
-  }
+  if (!calibrationSaveInFlight_) return;
   calibrationSaveInFlight_ = false;
-  if (mittisCalibrationSave_) {
-    mittisCalibrationSave_ = false;
-    if (succeeded) {
-      millimetersPerPulse_ = editedMillimetersPerPulse_;
-      speedCalculator_.setMillimetersPerPulse(millimetersPerPulse_);
-      domain::EventRecord accepted =
-          makeEvent(domain::DomainEventType::MITTIS_ACCEPTED);
-      accepted.payload.oldCalibration =
-          competition_.mittisProposal().oldMillimetersPerPulse;
-      accepted.payload.proposedCalibration = millimetersPerPulse_;
-      appendEvent(accepted);
-      const uint16_t endedSegment = competition_.currentSegmentIndex();
-      const domain::PointResult result = competition_.resolveMittisProposal();
-      calibrationSaveFailed_ = false;
-      completeMittisPoint(result, endedSegment);
-    } else {
-      editedMillimetersPerPulse_ = millimetersPerPulse_;
-      calibrationSaveFailed_ = true;
-    }
-    return;
-  }
-  if (succeeded) {
-    millimetersPerPulse_ = editedMillimetersPerPulse_;
-    speedCalculator_.setMillimetersPerPulse(millimetersPerPulse_);
-    calibrationSaveFailed_ = false;
+  const bool mittis = mittisCalibrationSave_;
+  mittisCalibrationSave_ = false;
+  calibrationSaveFailed_ = !succeeded;
+  if (!succeeded) return;
+
+  calibration_ = calibrationDraft_;
+  speedCalculator_.setMillimetersPerPulse(millimetersPerPulse());
+  if (mittis)
+    acceptMittisCalibration();
+  else
     openMainMenu(2);
-  } else {
-    calibrationSaveFailed_ = true;
-  }
+}
+
+void ApplicationCore::acceptMittisCalibration() {
+  domain::EventRecord accepted =
+      makeEvent(domain::DomainEventType::MITTIS_ACCEPTED);
+  accepted.payload.oldCalibration =
+      competition_.mittisProposal().oldMillimetersPerPulse;
+  accepted.payload.proposedCalibration = millimetersPerPulse();
+  appendEvent(accepted);
+  const uint16_t endedSegment = competition_.currentSegmentIndex();
+  completePoint(competition_.resolveMittisProposal(), endedSegment);
 }
 
 void ApplicationCore::setInitialTextColor(domain::TextColor color) {

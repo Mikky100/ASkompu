@@ -48,6 +48,15 @@ void formatSegmentValue(char* text, size_t size,
   }
 }
 
+const char* tireName(domain::calibration::Tire tire) {
+  switch (tire) {
+    case domain::calibration::Tire::SORA: return "SORA";
+    case domain::calibration::Tire::TALVI: return "TALVI";
+    case domain::calibration::Tire::ASFALTTI: return "ASFALTTI";
+  }
+  return "";
+}
+
 const char* eventTypeName(domain::DomainEventType type) {
   switch (type) {
     case domain::DomainEventType::NORMAL_POINT: return "VAIHTOPISTE";
@@ -132,7 +141,8 @@ bool sameSegment(const domain::SegmentDefinition& first,
 
 bool currentSegmentChanged(const core::CompetitionDisplayModel& first,
                            const core::CompetitionDisplayModel& second) {
-  return first.hasCurrentSegment != second.hasCurrentSegment ||
+  return first.roadBreakActive != second.roadBreakActive ||
+         first.hasCurrentSegment != second.hasCurrentSegment ||
          (first.hasCurrentSegment &&
           !sameSegment(first.currentSegment, second.currentSegment));
 }
@@ -222,6 +232,7 @@ bool DisplayView::begin() {
 }
 
 void DisplayView::setBacklight(bool enabled) {
+  if (hasRendered_ && backlightEnabled_ == enabled) return;
   backlightEnabled_ = enabled;
 #if defined(TFT_BL)
   pinMode(TFT_BL, OUTPUT);
@@ -464,7 +475,8 @@ void DisplayView::render(const core::DisplayModel& model) {
       canvas_.pushSprite(0, top, 0, top, BoardConfig::DISPLAY_WIDTH,
                          bottom - top);
     }
-  } else if (model.screen == core::Screen::Diagnostics ||
+  } else if (model.screen == core::Screen::CalibrationEdit ||
+             model.screen == core::Screen::Diagnostics ||
              model.screen == core::Screen::PulseDiagnostics) {
     canvas_.pushSprite(0, 0);
   } else {
@@ -661,7 +673,9 @@ void DisplayView::showMittis(const core::MittisDisplayModel& model) {
     std::snprintf(valueText, sizeof(valueText), "MITTAUS EI KELPAA");
   canvas_.setTextDatum(TC_DATUM);
   canvas_.setTextColor(textColor_, DISPLAY_BACKGROUND_COLOR);
-  canvas_.drawString("MITTIS KERROIN", BoardConfig::DISPLAY_WIDTH / 2, 10, 2);
+  char title[32];
+  std::snprintf(title, sizeof(title), "MITTIS   %s   mm/pulssi", tireName(model.active));
+  canvas_.drawString(title, BoardConfig::DISPLAY_WIDTH / 2, 10, 2);
   canvas_.setTextDatum(MC_DATUM);
   canvas_.setTextSize(2);
   canvas_.setTextColor(textColor_, DISPLAY_BACKGROUND_COLOR);
@@ -723,6 +737,8 @@ void DisplayView::showBasicView(const core::DisplayModel& model) {
     formatSegmentValue(currentValue, sizeof(currentValue),
                        model.competition.currentSegment);
     currentLabel = driveSegmentLabel(model.competition.currentSegment);
+    if (model.competition.roadBreakActive && !currentLabel[0])
+      currentLabel = "TK";
   }
   if (model.competition.hasNextSegment) {
     formatDriveSegmentRange(nextRange, sizeof(nextRange),
@@ -937,21 +953,28 @@ void DisplayView::showMenu(const core::MenuDisplayModel& model) {
 
 void DisplayView::showCalibration(
     const core::CalibrationDisplayModel& model) {
-  char valueText[32];
-  std::snprintf(valueText, sizeof(valueText), "%lu",
+  const int16_t x = BoardConfig::DISPLAY_WIDTH / 2;
+  const int16_t h = BoardConfig::DISPLAY_HEIGHT;
+  char active[48], value[32];
+  std::snprintf(active, sizeof(active), "KAYTOSSA  %s  %lu mm/pulssi",
+                tireName(model.active),
+                static_cast<unsigned long>(model.activeMillimetersPerPulse));
+  std::snprintf(value, sizeof(value),
+                model.editing ? "[%lu] mm/pulssi" : "%lu mm/pulssi",
                 static_cast<unsigned long>(model.editedMillimetersPerPulse));
-  canvas_.setTextDatum(TC_DATUM);
-  canvas_.setTextColor(textColor_, DISPLAY_BACKGROUND_COLOR);
-  canvas_.drawString("MITTARIKERROIN", BoardConfig::DISPLAY_WIDTH / 2, 10, 2);
   canvas_.setTextDatum(MC_DATUM);
+  canvas_.setTextColor(textColor_, DISPLAY_BACKGROUND_COLOR);
+  canvas_.setTextSize(1);
+  canvas_.drawString(active, x, h / 9, 2);
   canvas_.setTextSize(2);
-  canvas_.setTextColor(textColor_, DISPLAY_BACKGROUND_COLOR);
-  canvas_.drawString(valueText, BoardConfig::DISPLAY_WIDTH / 2, 75, 2);
-  canvas_.setTextColor(textColor_, DISPLAY_BACKGROUND_COLOR);
+  canvas_.drawString(tireName(model.selected), x, h / 3, 2);
+  canvas_.drawString(value, x, h * 9 / 16, 2);
+  canvas_.setTextSize(1);
+  const char* action = model.editing ? "TALLENNA" :
+      (model.selected == model.active ? "MUOKKAA" : "VAIHDA");
   if (model.saveFailed)
-    canvas_.drawString("TALLENNUSVIRHE", BoardConfig::DISPLAY_WIDTH / 2,
-                       118, 2);
-  drawFooter("VASEN: PERU", "YLOS/ALAS: +/-1", "OIKEA: OK", textColor_);
+    canvas_.drawString("TALLENNUSVIRHE", x, h * 3 / 4, 2);
+  drawFooter("PERU", model.editing ? "+/-1" : "RENGAS", action, textColor_);
 }
 
 void DisplayView::showOrder(const core::OrderDisplayModel& model) {

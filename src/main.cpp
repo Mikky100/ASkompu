@@ -19,7 +19,12 @@ namespace {
 
 constexpr uint32_t DEBOUNCE_MS = 12;
 constexpr uint32_t FOOT_RESET_DEBOUNCE_MS = 5;
+#ifdef ASKOMPU_HAS_FOOT_RESET_PIN
+// Poll often enough to observe a stable foot reset after its shorter debounce.
+constexpr uint32_t POLL_INTERVAL_MS = FOOT_RESET_DEBOUNCE_MS;
+#else
 constexpr uint32_t POLL_INTERVAL_MS = 10;
+#endif
 constexpr uint32_t POINT_LONG_PRESS_MS = 2000;
 constexpr uint32_t POINT_MINIMUM_PRESS_INTERVAL_MS = 500;
 constexpr uint32_t REVERSE_STABILITY_MS = 20;
@@ -145,8 +150,11 @@ bool dispatchPointButton(uint32_t nowMs) {
 
 bool dispatchLeftButton(uint32_t nowMs) {
   bool dispatched = false;
-  const bool diagnostics = application.screen() == core::Screen::Diagnostics;
-  if (leftButton.consumePressedEvent() && diagnostics) {
+  // A diagnostic press can change screens before this contact is released.
+  static bool diagnostics = false;
+  const bool pressed = leftButton.consumePressedEvent();
+  if (pressed) diagnostics = application.screen() == core::Screen::Diagnostics;
+  if (pressed && diagnostics) {
     application.handleButton(
         {core::ButtonId::Left, core::ButtonEventType::Press, nowMs});
     dispatched = true;
@@ -173,8 +181,11 @@ bool dispatchLeftButton(uint32_t nowMs) {
 
 bool dispatchRightButton(uint32_t nowMs) {
   bool dispatched = false;
-  const bool diagnostics = application.screen() == core::Screen::Diagnostics;
-  if (rightButton.consumePressedEvent() && diagnostics) {
+  // A diagnostic press can change screens before this contact is released.
+  static bool diagnostics = false;
+  const bool pressed = rightButton.consumePressedEvent();
+  if (pressed) diagnostics = application.screen() == core::Screen::Diagnostics;
+  if (pressed && diagnostics) {
     application.handleButton({core::ButtonId::Right,
                               core::ButtonEventType::Press, nowMs});
     dispatched = true;
@@ -204,13 +215,13 @@ bool dispatchRightButton(uint32_t nowMs) {
 
 void setup() {
   Serial.begin(115200);
-  Serial.printf("ASkompu 0.1.2 build %s %s\n", __DATE__, __TIME__);
+  Serial.printf("ASkompu 0.1.3 build %s %s\n", __DATE__, __TIME__);
 
   const settings::CalibrationLoadResult calibration =
       settingsRepository.loadCalibration();
-  application.setInitialMillimetersPerPulse(calibration.millimetersPerPulse);
-  pulseInput.setMinimumPulseIntervalUs(input::minimumPulseIntervalUs(
-      calibration.millimetersPerPulse, MAXIMUM_ACCEPTED_SPEED_KMH));
+  application.setInitialCalibration(calibration.profiles);
+  pulseInput.changeMinimumInterval(input::minimumPulseIntervalUs(
+      calibration.profiles.current(), MAXIMUM_ACCEPTED_SPEED_KMH));
   const settings::TextColorLoadResult textColor =
       settingsRepository.loadTextColor();
   application.setInitialTextColor(textColor.color);
@@ -221,7 +232,7 @@ void setup() {
   application.setInitialDisplaySettings(
       settingsRepository.loadDisplaySettings().settings);
   Serial.printf("Calibration: %lu mm/pulse%s\n",
-                static_cast<unsigned long>(calibration.millimetersPerPulse),
+                static_cast<unsigned long>(calibration.profiles.current()),
                 calibration.usedDefault ? " (default)" : " (NVS)");
   domain::RouteOrder routeOrder;
   if (routeOrderStore.load(routeOrder)) {
@@ -386,16 +397,27 @@ void loop() {
     Serial.printf("Competition progress restore: %s\n",
                   progressRestored ? "ok" : "rejected; started from route");
 
-  uint32_t calibrationToSave = 0;
+  domain::calibration::Profiles calibrationToSave;
   if (application.takeCalibrationSaveRequest(calibrationToSave)) {
     const bool saved = settingsRepository.saveCalibration(calibrationToSave);
-    application.completeCalibrationSave(saved);
     if (saved) {
-      pulseInput.setMinimumPulseIntervalUs(input::minimumPulseIntervalUs(
-          calibrationToSave, MAXIMUM_ACCEPTED_SPEED_KMH));
-      Serial.printf("Saved calibration: %lu mm/pulse\n",
-                    static_cast<unsigned long>(calibrationToSave));
+      // Pulses may arrive during the NVS write. Drain those at the old
+      // calibration at the same instant the ISR starts using the new filter.
+      const auto pending = pulseInput.changeMinimumInterval(
+          input::minimumPulseIntervalUs(calibrationToSave.current(),
+                                         MAXIMUM_ACCEPTED_SPEED_KMH));
+      if (pending.pendingPulses) {
+        application.handleDistancePulses(
+            {pending.pendingPulses, pending.previousPulseAtUs,
+             pending.lastPulseAtUs, clockSource.monotonicMicroseconds(),
+             reverseFilter.active()});
+        pulseInput.recordDelivered(pending.pendingPulses);
+      }
     }
+    application.completeCalibrationSave(saved);
+    if (saved)
+      Serial.printf("Saved calibration: %lu mm/pulse\n",
+                    static_cast<unsigned long>(application.millimetersPerPulse()));
   }
 
   domain::TextColor textColorToSave = domain::TextColor::WHITE;
